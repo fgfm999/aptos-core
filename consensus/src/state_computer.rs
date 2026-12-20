@@ -258,6 +258,12 @@ impl StateComputer for ExecutionProxy {
         consensus_publisher: Option<Arc<ConsensusPublisher>>,
         enable_v2_observer_messages: bool,
     ) {
+        crate::consensus_observer::common::prediction::epoch(
+            epoch_state.epoch,
+            transaction_deduper.clone(),
+            transaction_shuffler.clone(),
+            self.txn_filter_config.is_enabled(),
+        );
         *self.state.write() = Some(MutableState {
             validators: epoch_state
                 .verifier

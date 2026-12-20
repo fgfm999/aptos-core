@@ -5,7 +5,7 @@ use crate::{
     block_preparer::BlockPreparer,
     block_storage::tracing::{observe_block, BlockStage},
     consensus_observer::{
-        network::observer_message::ConsensusObserverMessage,
+        common::prediction, network::observer_message::ConsensusObserverMessage,
         publisher::consensus_publisher::ConsensusPublisher,
     },
     counters::{self, update_counters_for_block, update_counters_for_compute_result},
@@ -801,6 +801,7 @@ impl PipelineBuilder {
 
         tracker.start_working();
 
+        prediction::prepared(block.id(), max_txns_from_block_to_execute);
         let (input_txns, block_gas_limit) = preparer
             .prepare_block(
                 &block,
@@ -1034,6 +1035,7 @@ impl PipelineBuilder {
             Instant::now(),
         );
         tracker.start_working();
+        let has_randomness = matches!(&rand_result, Some(Some(_)));
         let metadata_txn = match (rand_result, decryption_outcome) {
             (Some(maybe_rand), DecryptionOutcome::Legacy(decryption_key)) => {
                 block.new_metadata_with_rand_and_dec_key(&validator, maybe_rand, decryption_key)
@@ -1102,12 +1104,13 @@ impl PipelineBuilder {
 
         let start = Instant::now();
         tokio::task::spawn_blocking(move || {
+            let execution_start = Instant::now();
             crate::consensus_observer::common::timeline::record(
                 "execute_start",
                 block.id(),
                 block.epoch(),
                 block.round(),
-                Instant::now(),
+                execution_start,
             );
             let result = executor
                 .execute_and_update_state(
@@ -1117,12 +1120,16 @@ impl PipelineBuilder {
                 )
                 .map_err(anyhow::Error::from);
             if result.is_ok() {
+                let done = Instant::now();
+                prediction::executed(
+                    &block, execution_start, done, &user_txns, block_gas_limit, has_randomness,
+                );
                 crate::consensus_observer::common::timeline::record(
                     "execute_done",
                     block.id(),
                     block.epoch(),
                     block.round(),
-                    Instant::now(),
+                    done,
                 );
             }
             result

@@ -5,4 +5,5 @@ pub mod error;
 pub mod logging;
 pub mod metrics;
 
+pub(crate) mod prediction;
 pub(crate) mod timeline;

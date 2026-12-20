@@ -5,7 +5,7 @@ use crate::{
     consensus_observer::{
         common::{
             logging::{LogEntry, LogSchema},
-            metrics,
+            metrics, prediction,
         },
         network::{
             network_handler::ConsensusObserverNetworkMessage,
@@ -227,6 +227,7 @@ impl ConsensusObserver {
             0,
             Instant::now(),
         );
+        prediction::reset();
         // Clear the observer block data
         let root = self.observer_block_data.lock().clear_block_data();
 
@@ -460,6 +461,8 @@ impl ConsensusObserver {
         // Existing stale/duplicate checks and proof verification above select the first
         // accepted current-epoch payload. Use its ingress time, not verification time.
         if verified_payload {
+            let verified_at = Instant::now();
+            prediction::verified(&block_payload, payload_ingress, verified_at);
             crate::consensus_observer::common::timeline::record(
                 "payload_ingress",
                 block_payload.block().id(),
@@ -472,7 +475,7 @@ impl ConsensusObserver {
                 block_payload.block().id(),
                 block_epoch,
                 block_round,
-                Instant::now(),
+                verified_at,
             );
             metrics::observe_payload_arrival(
                 payload_received_at,
@@ -693,6 +696,9 @@ impl ConsensusObserver {
         // Process the message based on the type
         match message {
             ConsensusObserverDirectSend::OrderedBlock(ordered_block) => {
+                for block in ordered_block.blocks() {
+                    prediction::order(block.id(), ingress_instant);
+                }
                 self.process_ordered_block_message(
                     peer_network_id,
                     message_received_time,
@@ -719,6 +725,9 @@ impl ConsensusObserver {
                 .await;
             },
             ConsensusObserverDirectSend::OrderedBlockWithWindow(ordered_block_with_window) => {
+                for block in ordered_block_with_window.ordered_block().blocks() {
+                    prediction::order(block.id(), ingress_instant);
+                }
                 self.process_ordered_block_with_window_message(
                     peer_network_id,
                     message_received_time,
@@ -727,6 +736,9 @@ impl ConsensusObserver {
                 .await;
             },
             ConsensusObserverDirectSend::OrderedBlockV2(ordered_block_v2) => {
+                for block in ordered_block_v2.blocks() {
+                    prediction::order(block.id(), ingress_instant);
+                }
                 self.process_ordered_block_message(
                     peer_network_id,
                     message_received_time,
