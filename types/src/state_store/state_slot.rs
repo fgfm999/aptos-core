@@ -17,7 +17,7 @@ use StateSlotKind::*;
 ///
 /// `state_key` is `None` for slots from the hot state base, which keeps only the key hash to save
 /// memory. That includes slots loaded from the hot state KV DB.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StateSlot {
     state_key: Option<StateKey>,
     kind: StateSlotKind,
@@ -28,7 +28,7 @@ pub struct StateSlot {
 /// value_version: non-empty value changed at this version
 /// hot_since_version: the timestamp of a hot value / vacancy in the hot state, which determines
 ///                    the order of eviction
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum StateSlotKind {
     ColdVacant,
     HotVacant {

@@ -928,6 +928,8 @@ fn execution_probe_publishes_before_ledger_commit() {
         let mut fixture = TestExecutor::new();
         fixture.executor =
             BlockExecutor::new(fixture.db.clone()).with_execution_probe(Some(publisher));
+        // Lazy initialization emits a reset boundary, which closes v0 streams.
+        let parent = fixture.executor.committed_block_id();
         let mut client =
             aptos_execution_probe::wire::execution_probe_client::ExecutionProbeClient::connect(
                 format!("http://{address}"),
@@ -935,7 +937,7 @@ fn execution_probe_publishes_before_ledger_commit() {
             .await
             .unwrap();
         let mut stream = client
-            .subscribe(aptos_execution_probe::wire::SubscribeRequest {})
+            .subscribe(aptos_execution_probe::wire::SubscribeRequest::default())
             .await
             .unwrap()
             .into_inner();
@@ -949,7 +951,6 @@ fn execution_probe_publishes_before_ledger_commit() {
             .version();
         let txn = encode_mint_transaction(gen_address(77), 100);
         let hash = txn.committed_hash().to_vec();
-        let parent = fixture.executor.committed_block_id();
         fixture
             .executor
             .execute_and_update_state(

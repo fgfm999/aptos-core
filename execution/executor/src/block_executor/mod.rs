@@ -49,12 +49,16 @@ use fail::fail_point;
 use std::{sync::Arc, time::Instant};
 
 pub mod block_tree;
+#[cfg(unix)]
+pub mod shadow;
 
 pub struct BlockExecutor<V> {
     pub db: DbReaderWriter,
     inner: RwLock<Option<BlockExecutorInner<V>>>,
     execution_lock: Mutex<()>,
     probe: Option<aptos_execution_probe::Publisher>,
+    #[cfg(unix)]
+    replay: Option<Arc<shadow::Replay>>,
 }
 
 impl<V> BlockExecutor<V>
@@ -67,11 +71,21 @@ where
             inner: RwLock::new(None),
             execution_lock: Mutex::new(()),
             probe: None,
+            #[cfg(unix)]
+            replay: None,
         }
     }
 
     pub fn with_execution_probe(mut self, probe: Option<aptos_execution_probe::Publisher>) -> Self {
         self.probe = probe;
+        self
+    }
+
+    pub fn with_shadow_replay(mut self, config: &aptos_config::config::ExecutionConfig) -> Self {
+        #[cfg(unix)]
+        if config.shadow_replay_sample_rate != 0 {
+            self.replay = Some(shadow::Replay::new(config.clone()));
+        }
         self
     }
 
@@ -102,6 +116,10 @@ where
         let _guard = CONCURRENCY_GAUGE.concurrency_with(&["block", "reset"]);
 
         let mut inner = self.inner.write();
+        #[cfg(unix)]
+        if let Some(replay) = &self.replay {
+            replay.invalidate();
+        }
         let next = BlockExecutorInner::new(self.db.clone())?;
         if let Some(probe) = &self.probe {
             let ledger = self.db.reader.get_latest_ledger_info()?;
@@ -125,15 +143,29 @@ where
         let block_id = block.block_id;
         let inner = self.inner.read();
         let capture = self.probe.as_ref().and_then(|probe| probe.capture());
+        #[cfg(unix)]
+        let mut captured = None;
         let output = inner
             .as_ref()
             .ok_or_else(|| ExecutorError::InternalError {
                 error: "BlockExecutor is not reset".into(),
             })?
-            .execute_and_update_state(block, parent_block_id, onchain_config, capture.is_some())?;
+            .execute_and_update_state(
+                block,
+                parent_block_id,
+                onchain_config,
+                capture.is_some(),
+                #[cfg(unix)]
+                self.replay.as_ref().map(|replay| (replay, &mut captured)),
+            )?;
         drop(inner);
         if let (Some(probe), Some(generation), Some(output)) = (&self.probe, capture, output) {
             probe.publish(generation, block_id, parent_block_id, output);
+        }
+        #[cfg(unix)]
+        if let Some((job, expected)) = captured {
+            drop(_guard);
+            job.submit(expected);
         }
         Ok(())
     }
@@ -195,6 +227,10 @@ where
         let _guard = CONCURRENCY_GAUGE.concurrency_with(&["block", "finish"]);
 
         let mut inner = self.inner.write();
+        #[cfg(unix)]
+        if let Some(replay) = &self.replay {
+            replay.invalidate();
+        }
         if let Some(probe) = &self.probe {
             probe.executor_finish();
         }
@@ -241,6 +277,7 @@ where
         parent_block_id: HashValue,
         onchain_config: BlockExecutorConfigFromOnchain,
         capture_probe: bool,
+        #[cfg(unix)] replay: Option<shadow::Hook<'_>>,
     ) -> ExecutorResult<Option<aptos_executor_types::execution_output::ExecutionOutput>> {
         let _timer = BLOCK_EXECUTION_WORKFLOW_WHOLE.start_timer();
         let ExecutableBlock {
@@ -313,6 +350,25 @@ where
                 )))
             });
 
+            #[cfg(unix)]
+            let job = replay.and_then(|(runner, slot)| {
+                runner
+                    .capture(
+                        block_id,
+                        parent_block_id,
+                        onchain_config,
+                        &transactions,
+                        &auxiliary_info,
+                        || {
+                            Ok(CachedStateView::new(
+                                StateViewId::BlockExecution { block_id },
+                                Arc::clone(&self.db.reader),
+                                parent_output.result_state().latest().clone(),
+                            )?)
+                        },
+                    )
+                    .map(|capture| (capture, slot))
+            });
             let output = DoGetExecutionOutput::by_transaction_execution(
                 &self.block_executor,
                 transactions,
@@ -334,6 +390,10 @@ where
                 onchain_config,
                 TransactionSliceMetadata::block(parent_block_id, block_id),
             )?;
+            #[cfg(unix)]
+            if let Some((job, slot)) = job {
+                *slot = Some((job, output.clone()));
+            }
             execution_output_us = execution_output_start.map(|at| at.elapsed().as_micros() as u64);
             output
         };

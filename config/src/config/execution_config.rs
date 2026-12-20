@@ -70,6 +70,8 @@ pub struct ExecutionConfig {
     /// If enabled, runtime checks like paranoid type checks may be performed in parallel in post
     /// commit hook in Block-STM.
     pub async_runtime_checks: bool,
+    /// PFN observer only. Replay one in N blocks in an isolated process. Zero disables replay.
+    pub shadow_replay_sample_rate: u32,
     /// Enables pre-write optimization for parallel execution.
     pub enable_pre_write: bool,
 }
@@ -107,6 +109,7 @@ impl Default for ExecutionConfig {
             blockstm_v2_enabled: true,
             layout_caches_enabled: true,
             async_runtime_checks: false,
+            shadow_replay_sample_rate: 0,
             enable_pre_write: true,
         }
     }
