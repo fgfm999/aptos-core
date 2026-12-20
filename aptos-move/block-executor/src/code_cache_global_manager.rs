@@ -275,7 +275,10 @@ impl AptosModuleCacheManager {
         state_view: &impl StateView,
         transaction_slice_metadata: TransactionSliceMetadata,
     ) -> Result<AptosModuleCacheManagerGuard<'_>, VMStatus> {
-        let mut guard = self.try_lock_inner(state_view, transaction_slice_metadata)?;
+        let mut guard = crate::shadow_timing::measure(
+            |t| &mut t.cache_ready,
+            || self.try_lock_inner(state_view, transaction_slice_metadata),
+        )?;
 
         // MonoMove uses its own code cache, so the legacy framework prefetch does not apply.
         // TODO(completeness): prefetch framework for MonoMove into cache.
@@ -294,7 +297,11 @@ impl AptosModuleCacheManager {
                 .module_cache_config
                 .prefetch_framework_code
         {
-            prefetch_aptos_framework(state_view, &mut guard).map_err(|err| {
+            crate::shadow_timing::measure(
+                |t| &mut t.framework_prefetch,
+                || prefetch_aptos_framework(state_view, &mut guard),
+            )
+            .map_err(|err| {
                 alert_or_println!("Failed to load Aptos framework to module cache: {:?}", err);
                 VMError::from(err).into_vm_status()
             })?;

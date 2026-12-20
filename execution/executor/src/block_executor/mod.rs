@@ -156,7 +156,7 @@ where
             probe.publish(generation, block_id, parent_block_id, output);
         }
         if let Some((job, expected)) = captured {
-            drop(_guard);
+            // Preserve parent/child order. Submission is a nonblocking try_send.
             job.submit(expected);
         }
         Ok(())

@@ -79,6 +79,10 @@ pub struct ExecutionConfig {
     pub shadow_replay_concurrency: u16,
     /// Consecutive attempts per sample, including metadata-only blocks.
     pub shadow_replay_window: u16,
+    /// Soft snapshot budget, including formal execution and time in the queue.
+    pub shadow_replay_hold_budget_ms: u32,
+    /// Stop sampling after this many consecutive expired snapshots.
+    pub shadow_replay_timeout_limit: u16,
     /// Enables pre-write optimization for parallel execution.
     pub enable_pre_write: bool,
 }
@@ -120,6 +124,8 @@ impl Default for ExecutionConfig {
             shadow_replay_sample_rate: 0,
             shadow_replay_concurrency: 2,
             shadow_replay_window: 1,
+            shadow_replay_hold_budget_ms: 300,
+            shadow_replay_timeout_limit: 3,
             enable_pre_write: true,
         }
     }
@@ -194,11 +200,14 @@ impl ConfigSanitizer for ExecutionConfig {
 
         if execution_config.shadow_replay_enabled
             && (execution_config.shadow_replay_concurrency == 0
-                || execution_config.shadow_replay_window == 0)
+                || execution_config.shadow_replay_window == 0
+                || execution_config.shadow_replay_hold_budget_ms == 0
+                || execution_config.shadow_replay_timeout_limit == 0)
         {
             return Err(Error::ConfigSanitizerFailed(
                 sanitizer_name,
-                "shadow_replay_concurrency and shadow_replay_window must be positive".into(),
+                "Shadow replay concurrency, window, hold budget and timeout limit must be positive"
+                    .into(),
             ));
         }
 
@@ -429,6 +438,15 @@ mod test {
         config.execution.shadow_replay_enabled = true;
         let validate =
             |config: &NodeConfig| ExecutionConfig::sanitize(config, NodeType::Validator, None);
+        validate(&config).unwrap();
+        assert_eq!(config.execution.shadow_replay_hold_budget_ms, 300);
+        assert_eq!(config.execution.shadow_replay_timeout_limit, 3);
+        config.execution.shadow_replay_hold_budget_ms = 0;
+        assert!(validate(&config).is_err());
+        config.execution.shadow_replay_hold_budget_ms = 500;
+        config.execution.shadow_replay_timeout_limit = 0;
+        assert!(validate(&config).is_err());
+        config.execution.shadow_replay_timeout_limit = 2;
         validate(&config).unwrap();
         config.execution.shadow_replay_concurrency = 0;
         assert!(validate(&config).is_err());

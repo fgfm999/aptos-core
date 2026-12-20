@@ -6,6 +6,7 @@
 //! publish it, or call ledger/state-update workflows on the replay thread.
 
 use anyhow::{ensure, Result};
+use aptos_block_executor::shadow_timing::{self, ShadowTiming};
 use aptos_block_executor::txn_provider::{default::DefaultTxnProvider, TxnProvider};
 use aptos_config::config::ExecutionConfig;
 use aptos_crypto::HashValue;
@@ -27,13 +28,14 @@ use aptos_types::{
 use aptos_vm::aptos_vm::ShadowBlockExecutor;
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc, Arc,
     },
     time::{Duration, Instant},
 };
 
-const HOLD_BUDGET: Duration = Duration::from_millis(100);
+// Bound retained state references independently of the requested sample window.
+const MAX_IN_FLIGHT: usize = 8;
 
 struct Input {
     block: HashValue,
@@ -48,16 +50,34 @@ struct Output {
     epilogue: Option<Transaction>,
     outputs: Vec<TransactionOutput>,
     vm_time: Duration,
+    phases: ShadowTiming,
 }
 
 // A single owner, no sharing of the formal module manager, no set_* VM globals.
 // A skipped block must break cache continuity even in a continuous sample window.
 #[derive(Default)]
 struct Engine {
+    timeout_generation: u64,
+    timeouts: u16,
     cached: Option<(u64, u64, HashValue, ShadowBlockExecutor)>,
 }
 
 impl Engine {
+    fn record_timeout(&mut self, runner: &Replay, block: HashValue) -> bool {
+        self.cached = None;
+        self.timeouts = self.timeouts.saturating_add(1);
+        let stop = self.timeouts >= runner.timeout_limit;
+        if stop {
+            runner.stopped.store(true, Ordering::Release);
+            warn!(
+                "OBSERVER_SHADOW_STOP block={} reason=snapshot_timeout streak={}",
+                block.to_hex(),
+                self.timeouts
+            );
+        }
+        stop
+    }
+
     fn execute(
         &mut self,
         input: &Input,
@@ -75,6 +95,8 @@ impl Engine {
             Some((_, _, id, executor)) => (executor, id == input.parent),
             None => (ShadowBlockExecutor::new(concurrency), false),
         };
+        // Discard any partial measurements from an earlier failed call.
+        shadow_timing::take();
         let start = Instant::now();
         let (mut outputs, epilogue) = executor
             .execute_block(
@@ -96,6 +118,7 @@ impl Engine {
                 outputs,
                 epilogue: epilogue.map(|txn| txn.into_inner()),
                 vm_time,
+                phases: shadow_timing::take(),
             },
             consecutive,
         ))
@@ -192,13 +215,17 @@ impl Drop for Formal<'_> {
 
 pub(super) struct Replay {
     hold_budget: Duration,
+    timeout_limit: u16,
     #[cfg(test)]
     matches: AtomicU64,
+    #[cfg(test)]
+    consecutive_matches: AtomicU64,
     rate: u32,
     window: u16,
     remaining: Mutex<u16>,
     queue: mpsc::SyncSender<(Capture, ExecutionOutput, Instant)>,
-    busy: AtomicBool,
+    capacity: usize,
+    in_flight: AtomicUsize,
     stopped: AtomicBool,
     generation: AtomicU64,
     activity: Mutex<Activity>,
@@ -207,7 +234,7 @@ pub(super) struct Replay {
 struct Permit(Arc<Replay>);
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.0.busy.store(false, Ordering::Release);
+        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -223,7 +250,9 @@ pub(super) struct Capture {
 impl Replay {
     pub(super) fn new(config: &ExecutionConfig) -> Arc<Self> {
         let concurrency = usize::from(config.shadow_replay_concurrency);
-        let (queue, rx) = mpsc::sync_channel::<(Capture, ExecutionOutput, Instant)>(1);
+        let capacity = usize::from(config.shadow_replay_window).clamp(1, MAX_IN_FLIGHT);
+        let hold_budget = Duration::from_millis(config.shadow_replay_hold_budget_ms.into());
+        let (queue, rx) = mpsc::sync_channel::<(Capture, ExecutionOutput, Instant)>(capacity);
         let worker = std::thread::Builder::new()
             .name("observer-replay".into())
             .spawn(move || {
@@ -236,18 +265,22 @@ impl Replay {
             warn!("OBSERVER_SHADOW result=spawn_error reason={}", error);
         }
         if worker.is_ok() {
-            info!("OBSERVER_SHADOW_CONFIG mode=in_process sample_rate={} window={} requested_concurrency={} hold_budget_ms={}",
-                config.shadow_replay_sample_rate, config.shadow_replay_window, concurrency, HOLD_BUDGET.as_millis());
+            info!("OBSERVER_SHADOW_CONFIG mode=in_process sample_rate={} window={} requested_concurrency={} hold_budget_ms={} timeout_limit={} capacity={}",
+                config.shadow_replay_sample_rate, config.shadow_replay_window, concurrency, hold_budget.as_millis(), config.shadow_replay_timeout_limit, capacity);
         }
         Arc::new(Self {
-            hold_budget: HOLD_BUDGET,
+            hold_budget,
+            timeout_limit: config.shadow_replay_timeout_limit,
             #[cfg(test)]
             matches: AtomicU64::new(0),
+            #[cfg(test)]
+            consecutive_matches: AtomicU64::new(0),
             rate: config.shadow_replay_sample_rate,
             window: config.shadow_replay_window.max(1),
             remaining: Mutex::new(0),
             queue,
-            busy: AtomicBool::new(false),
+            capacity,
+            in_flight: AtomicUsize::new(0),
             stopped: AtomicBool::new(worker.is_err()),
             generation: AtomicU64::new(0),
             activity: Mutex::new(Activity::default()),
@@ -280,6 +313,17 @@ impl Replay {
         }
         *remaining = self.window - 1;
         true
+    }
+
+    // Includes snapshots being captured, waiting and running. Release on every
+    // exit path, including failed formal execution and invalidated queued jobs.
+    fn reserve(self: &Arc<Self>) -> Option<Permit> {
+        self.in_flight
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < self.capacity).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Permit(self.clone()))
     }
 
     pub(super) fn capture(
@@ -334,11 +378,10 @@ impl Replay {
             info!("OBSERVER_SHADOW block={} result=oversize", block.to_hex());
             return None;
         }
-        if self.busy.swap(true, Ordering::AcqRel) {
+        let Some(permit) = self.reserve() else {
             info!("OBSERVER_SHADOW block={} result=busy", block.to_hex());
             return None;
-        }
-        let permit = Permit(self.clone());
+        };
         let Ok(view) = snapshot() else {
             warn!(
                 "OBSERVER_SHADOW block={} result=snapshot_error",
@@ -401,17 +444,26 @@ impl Capture {
         let block = input.block;
         let start = Instant::now();
         let stale = || runner.generation.load(Ordering::Acquire) != generation;
+        if runner.stopped.load(Ordering::Acquire) {
+            info!("OBSERVER_SHADOW block={} result=cancelled", block.to_hex());
+            return;
+        }
+        if engine.timeout_generation != generation {
+            engine.timeout_generation = generation;
+            engine.timeouts = 0;
+        }
         if stale() || formal.next_epoch_state.is_some() {
+            engine.timeouts = 0;
             engine.cached = None;
             info!("OBSERVER_SHADOW block={} result=reset", block.to_hex());
             return;
         }
         if captured.elapsed() > runner.hold_budget {
             drop(view);
-            runner.stopped.store(true, Ordering::Release);
-            engine.cached = None;
-            warn!("OBSERVER_SHADOW block={} result=timeout stopped=true stage=before_vm snapshot_hold_us={}",
-                block.to_hex(), captured.elapsed().as_micros());
+            let held = captured.elapsed();
+            let stopped = engine.record_timeout(runner, block);
+            warn!("OBSERVER_SHADOW block={} result=timeout stopped={} streak={} stage=before_vm snapshot_hold_us={} queue_us={}",
+                block.to_hex(), stopped, engine.timeouts, held.as_micros(), start.duration_since(queued).as_micros());
             return;
         }
         let active = runner.activity.lock().elapsed();
@@ -456,32 +508,40 @@ impl Capture {
             return;
         }
         let status = if comparison.is_err() {
+            runner.stopped.store(true, Ordering::Release);
+            engine.cached = None;
             "mismatch"
         } else if held > runner.hold_budget {
+            engine.record_timeout(runner, block);
             "timeout"
         } else {
+            engine.timeouts = 0;
             #[cfg(test)]
-            runner.matches.fetch_add(1, Ordering::Relaxed);
+            {
+                runner.matches.fetch_add(1, Ordering::Relaxed);
+                if consecutive {
+                    runner.consecutive_matches.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             "match"
         };
         info!(
             "OBSERVER_SHADOW block={} parent={} epoch={} generation={} result={} metadata={} inputs={} users={} \
              keep={} discard={} retry={} capture_us={} queue_us={} vm_us={} replay_us={} compare_us={} \
-             snapshot_hold_us={} overlap_us={} consecutive={}",
+             snapshot_hold_us={} overlap_us={} consecutive={} cache_ready_us={} framework_prefetch_us={} \
+             block_execution_us={} streak={} stopped={}",
             block.to_hex(), parent.to_hex(), epoch, generation, status, metadata, count, users,
             formal.to_commit.len(), formal.to_discard.len(), formal.to_retry.len(), capture_us,
             start.duration_since(queued).as_micros(), output.vm_time.as_micros(), replay_us,
-            compare_us, held.as_micros(), overlap.as_micros(), consecutive
+            compare_us, held.as_micros(), overlap.as_micros(), consecutive,
+            output.phases.cache_ready.as_micros(), output.phases.framework_prefetch.as_micros(),
+            output.phases.block_execution.as_micros(), engine.timeouts, runner.stopped.load(Ordering::Acquire)
         );
-        if status != "match" {
-            runner.stopped.store(true, Ordering::Release);
-            engine.cached = None;
+        if let Err(error) = comparison {
             warn!(
                 "OBSERVER_SHADOW_STOP block={} reason={}",
                 block.to_hex(),
-                comparison
-                    .err()
-                    .map_or_else(|| "snapshot_timeout".to_owned(), |e| e.to_string())
+                error
             );
         }
     }
@@ -540,6 +600,24 @@ mod tests {
         assert!(!replay.sampled(gen_block_id(1)));
     }
 
+    #[test]
+    fn window_retains_successors_without_unbounded_backlog() {
+        for window in [1, 4, 100] {
+            let runner = Replay::new(&ExecutionConfig {
+                shadow_replay_window: window,
+                ..Default::default()
+            });
+            let mut permits: Vec<_> = (0..usize::from(window).min(MAX_IN_FLIGHT))
+                .map(|_| runner.reserve().unwrap())
+                .collect();
+            assert!(runner.reserve().is_none());
+            permits.pop();
+            assert!(runner.reserve().is_some());
+            drop(permits);
+            assert_eq!(runner.in_flight.load(Ordering::Acquire), 0);
+        }
+    }
+
     // Force both VMs into execute_block concurrently, before either can
     // finish its first state read. No barrier is present in production.
     struct GatedView<'a> {
@@ -575,7 +653,7 @@ mod tests {
 
     fn wait_for_worker(runner: &Replay) {
         let deadline = Instant::now() + Duration::from_secs(30);
-        while runner.busy.load(Ordering::Acquire) {
+        while runner.in_flight.load(Ordering::Acquire) != 0 {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -605,11 +683,9 @@ mod tests {
         let executor = executor.with_shadow_replay(&settings);
         assert!(executor.replay.is_none());
         settings.shadow_replay_enabled = true;
-        let mut executor = executor.with_shadow_replay(&settings);
-        // Debug builds spend much longer verifying the genesis framework.
-        Arc::get_mut(executor.replay.as_mut().unwrap())
-            .unwrap()
-            .hold_budget = Duration::from_secs(30);
+        settings.shadow_replay_window = 4;
+        settings.shadow_replay_hold_budget_ms = 30_000;
+        let executor = executor.with_shadow_replay(&settings);
         let background = executor.replay.as_ref().unwrap();
         let parent = executor.committed_block_id();
         let id = gen_block_id(1);
@@ -657,6 +733,8 @@ mod tests {
                 || panic!()
             )
             .is_none());
+        let first_aux = block.auxiliary_info.clone();
+        let first_txns = ExecutableTransactions::Unsharded(job.input.provider.get_txns().clone());
         executor
             .execute_and_update_state(block, parent, config)
             .unwrap();
@@ -683,8 +761,16 @@ mod tests {
         let mut engine = Engine::default();
         let (mut serial, continuous) = engine.execute(&job.input, &job.view, 0, 1).unwrap();
         assert!(!continuous);
+        assert!(!serial.phases.cache_ready.is_zero());
+        assert!(!serial.phases.block_execution.is_zero());
+        assert!(
+            serial.phases.cache_ready
+                + serial.phases.framework_prefetch
+                + serial.phases.block_execution
+                <= serial.vm_time
+        );
         compare(&job.input, &formal, &serial).unwrap();
-        eprintln!("D0 single worker cold VM: {:?}", serial.vm_time);
+        eprintln!("D0 cold VM {:?} {:?}", serial.vm_time, serial.phases);
         serial.outputs[1] = TransactionOutput::new_empty_success();
         assert!(compare(&job.input, &formal, &serial).is_err());
 
@@ -721,7 +807,7 @@ mod tests {
         compare(&job.input, &formal, &parallel).unwrap();
         eprintln!("D1 concurrent cold VM: {:?}", parallel.vm_time);
         drop(job);
-        assert!(!runner.busy.load(Ordering::Acquire));
+        assert_eq!(runner.in_flight.load(Ordering::Acquire), 0);
 
         // A metadata-only successor must retain the previous module manager.
         let next = gen_block_id(2);
@@ -769,8 +855,9 @@ mod tests {
             .clone();
         let (warm, continuous) = engine.execute(&follow.input, &follow.view, 0, 2).unwrap();
         assert!(continuous);
+        assert!(warm.phases.framework_prefetch.is_zero());
         compare(&follow.input, &expected, &warm).unwrap();
-        eprintln!("D1 consecutive VM: {:?}", warm.vm_time);
+        eprintln!("D1 consecutive VM {:?} {:?}", warm.vm_time, warm.phases);
         // Replaying the same block again cannot count as a consecutive hit.
         let (repeated, continuous) = engine.execute(&follow.input, &follow.view, 0, 2).unwrap();
         assert!(!continuous);
@@ -778,21 +865,49 @@ mod tests {
         runner.invalidate();
         follow.run(&mut engine, 2, expected.clone(), Instant::now());
         assert!(engine.cached.is_none());
-        assert!(!runner.busy.load(Ordering::Acquire));
-        // An expired snapshot sent through the actual queue must stop
-        // sampling before executing, and release the only in-flight permit.
-        let mut expired = runner
-            .capture(
-                next,
-                id,
-                config,
-                &ExecutableTransactions::Unsharded(retry_txns),
-                &retry_aux,
-                || Ok(executor.state_view(id)?),
-            )
+        assert_eq!(runner.in_flight.load(Ordering::Acquire), 0);
+        // A single expired snapshot does not stop collection. An on-time
+        // match breaks the streak, even if the same block is replayed.
+        let runner = Replay::new(&ExecutionConfig {
+            shadow_replay_sample_rate: 1,
+            shadow_replay_hold_budget_ms: 30_000,
+            shadow_replay_window: 4,
+            ..Default::default()
+        });
+        let retry = ExecutableTransactions::Unsharded(retry_txns);
+        let make_job = || {
+            runner
+                .capture(next, id, config, &retry, &retry_aux, || {
+                    Ok(executor.state_view(id)?)
+                })
+                .unwrap()
+        };
+        // Hold both snapshots before the first submission, then send them
+        // back-to-back. The worker must see the parent before the child.
+        let first = runner
+            .capture(id, parent, config, &first_txns, &first_aux, || {
+                Ok(executor.state_view(parent)?)
+            })
             .unwrap();
-        expired.captured -= HOLD_BUDGET;
-        expired.submit(expected);
+        let child = make_job();
+        assert_eq!(runner.in_flight.load(Ordering::Acquire), 2);
+        first.submit(formal);
+        child.submit(expected.clone());
+        wait_for_worker(&runner);
+        assert_eq!(runner.matches.load(Ordering::Acquire), 2);
+        assert_eq!(runner.consecutive_matches.load(Ordering::Acquire), 1);
+        let expire = |mut job: Capture| {
+            job.captured -= runner.hold_budget;
+            job.submit(expected.clone());
+        };
+        expire(make_job());
+        make_job().submit(expected.clone());
+        expire(make_job());
+        expire(make_job());
+        wait_for_worker(&runner);
+        assert_eq!(runner.matches.load(Ordering::Acquire), 3);
+        assert!(!runner.stopped.load(Ordering::Acquire));
+        expire(make_job());
         wait_for_worker(&runner);
         assert!(runner.stopped.load(Ordering::Acquire));
         assert!(!runner.sampled(next));

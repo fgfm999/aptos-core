@@ -463,37 +463,42 @@ impl<
             BLOCK_EXECUTOR_CONCURRENCY.set(config.local.concurrency_level as i64);
         }
 
-        let ret = if is_mono_move {
-            BlockExecutor::<
-                SignatureVerifiedTransaction,
-                MonoTransactionExecutor,
-                S,
-                L,
-                TP,
-                AuxiliaryInfo,
-            >::new(config, transaction_commit_listener)
-            .execute_block(
-                signature_verified_block,
-                state_view,
-                &transaction_slice_metadata,
-                &mut module_cache_manager_guard,
-            )
-        } else {
-            BlockExecutor::<
-                SignatureVerifiedTransaction,
-                LegacyTransactionExecutor<E>,
-                S,
-                L,
-                TP,
-                AuxiliaryInfo,
-            >::new(config, transaction_commit_listener)
-            .execute_block(
-                signature_verified_block,
-                state_view,
-                &transaction_slice_metadata,
-                &mut module_cache_manager_guard,
-            )
-        };
+        let ret = aptos_block_executor::shadow_timing::measure(
+            |t| &mut t.block_execution,
+            || {
+                if is_mono_move {
+                    BlockExecutor::<
+                        SignatureVerifiedTransaction,
+                        MonoTransactionExecutor,
+                        S,
+                        L,
+                        TP,
+                        AuxiliaryInfo,
+                    >::new(config, transaction_commit_listener)
+                    .execute_block(
+                        signature_verified_block,
+                        state_view,
+                        &transaction_slice_metadata,
+                        &mut module_cache_manager_guard,
+                    )
+                } else {
+                    BlockExecutor::<
+                        SignatureVerifiedTransaction,
+                        LegacyTransactionExecutor<E>,
+                        S,
+                        L,
+                        TP,
+                        AuxiliaryInfo,
+                    >::new(config, transaction_commit_listener)
+                    .execute_block(
+                        signature_verified_block,
+                        state_view,
+                        &transaction_slice_metadata,
+                        &mut module_cache_manager_guard,
+                    )
+                }
+            },
+        );
         match ret {
             Ok(block_output) => {
                 let (transaction_outputs, block_epilogue_txn) = block_output.into_inner();
