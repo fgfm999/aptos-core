@@ -124,7 +124,8 @@ where
                 let flush_verifier_cache = self.environment.as_ref().is_none_or(|e| {
                     e.verifier_config_hash() != storage_environment.verifier_config_hash()
                 });
-                if flush_verifier_cache {
+                // Shadow environments own a fresh private cache on replacement.
+                if flush_verifier_cache && !aptos_vm_logging::is_shadow_execution() {
                     // Additionally, if the verifier config changes, we flush static verifier cache
                     // as well.
                     RuntimeEnvironment::flush_verified_module_cache();
@@ -137,18 +138,22 @@ where
 
         let environment = self.environment.as_ref().expect("Environment must be set");
         let runtime_environment = environment.runtime_environment();
-        RuntimeEnvironment::log_verified_cache_size();
+        let record_metrics = !aptos_vm_logging::is_shadow_execution();
 
         let num_interned_struct_names = runtime_environment
             .struct_name_index_map_size()
             .map_err(|err| err.finish(Location::Undefined).into_vm_status())?;
-        STRUCT_NAME_INDEX_MAP_NUM_ENTRIES.set(num_interned_struct_names as i64);
         let num_interned_tys = runtime_environment.ty_pool().num_interned_tys();
-        NUM_INTERNED_TYPES.set(num_interned_tys as i64);
         let num_interned_ty_vecs = runtime_environment.ty_pool().num_interned_ty_vecs();
-        NUM_INTERNED_TYPE_VECS.set(num_interned_ty_vecs as i64);
         let num_interned_module_ids = runtime_environment.module_id_pool().len();
-        NUM_INTERNED_MODULE_IDS.set(num_interned_module_ids as i64);
+
+        if record_metrics {
+            RuntimeEnvironment::log_verified_cache_size();
+            STRUCT_NAME_INDEX_MAP_NUM_ENTRIES.set(num_interned_struct_names as i64);
+            NUM_INTERNED_TYPES.set(num_interned_tys as i64);
+            NUM_INTERNED_TYPE_VECS.set(num_interned_ty_vecs as i64);
+            NUM_INTERNED_MODULE_IDS.set(num_interned_module_ids as i64);
+        }
 
         if num_interned_module_ids > config.max_interned_module_ids
             || num_interned_struct_names > config.max_struct_name_index_map_num_entries
@@ -163,8 +168,10 @@ where
         }
 
         let module_cache_size_in_bytes = self.module_cache.size_in_bytes();
-        GLOBAL_MODULE_CACHE_SIZE_IN_BYTES.set(module_cache_size_in_bytes as i64);
-        GLOBAL_MODULE_CACHE_NUM_MODULES.set(self.module_cache.num_modules() as i64);
+        if record_metrics {
+            GLOBAL_MODULE_CACHE_SIZE_IN_BYTES.set(module_cache_size_in_bytes as i64);
+            GLOBAL_MODULE_CACHE_NUM_MODULES.set(self.module_cache.num_modules() as i64);
+        }
 
         // If module cache stores too many modules, flush everything (including layouts).
         if module_cache_size_in_bytes > config.max_module_cache_size_in_bytes {
@@ -175,9 +182,11 @@ where
         // not fit), here we only set the bound and record metrics.
         self.module_cache
             .set_max_layout_cache_size_in_bytes(config.max_layout_cache_size_in_bytes);
-        GLOBAL_LAYOUT_CACHE_NUM_ENTRIES.set(self.module_cache.num_cached_layouts() as i64);
-        GLOBAL_LAYOUT_CACHE_SIZE_IN_BYTES
-            .set(self.module_cache.layout_cache_size_estimate_in_bytes() as i64);
+        if record_metrics {
+            GLOBAL_LAYOUT_CACHE_NUM_ENTRIES.set(self.module_cache.num_cached_layouts() as i64);
+            GLOBAL_LAYOUT_CACHE_SIZE_IN_BYTES
+                .set(self.module_cache.layout_cache_size_estimate_in_bytes() as i64);
+        }
 
         Ok(())
     }
@@ -227,8 +236,11 @@ impl AptosModuleCacheManager {
         transaction_slice_metadata: TransactionSliceMetadata,
     ) -> Result<AptosModuleCacheManagerGuard<'_>, VMStatus> {
         // Get the current environment from storage.
-        let storage_environment =
-            AptosEnvironment::new_with_delayed_field_optimization_enabled(&state_view);
+        let storage_environment = if aptos_vm_logging::is_shadow_execution() {
+            AptosEnvironment::new_for_shadow_replay(state_view)
+        } else {
+            AptosEnvironment::new_with_delayed_field_optimization_enabled(state_view)
+        };
 
         Ok(match self.legacy_module_cache_manager.try_lock() {
             Some(mut guard) => {

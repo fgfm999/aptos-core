@@ -8,7 +8,7 @@ use crate::{
     native_functions::{NativeFunction, NativeFunctions},
     storage::{
         ty_tag_converter::{TypeTagCache, TypeTagConverter},
-        verified_module_cache::{VerifierCacheKey, VERIFIED_MODULES_CACHE},
+        verified_module_cache::{VerifiedModuleCache, VerifierCacheKey, VERIFIED_MODULES_CACHE},
     },
     Module, Script,
 };
@@ -45,6 +45,9 @@ const MEM_MODULE_BYTES: &[u8] = include_bytes!("mem.mv");
 /// [MoveVM] runtime environment encapsulating different configurations. Shared between the VM and
 /// the code cache, possibly across multiple threads.
 pub struct RuntimeEnvironment {
+    // An isolated replay environment must not populate or evict live verifier entries.
+    // Allocate the LRU lazily: a candidate environment is constructed for each block.
+    private_verifier: Option<Arc<std::sync::OnceLock<VerifiedModuleCache>>>,
     /// Configuration for the VM. Contains information about enabled checks, verification,
     /// deserialization, etc.
     vm_config: VMConfig,
@@ -118,11 +121,24 @@ impl RuntimeEnvironment {
         Self {
             vm_config,
             natives,
+            private_verifier: None,
             verifier_config_hash,
             struct_name_index_map: Arc::new(StructNameIndexMap::empty()),
             ty_tag_cache: Arc::new(TypeTagCache::empty()),
             interned_ty_pool: Arc::new(InternedTypePool::new()),
             interned_module_id_pool: Arc::new(InternedModuleIdPool::new()),
+        }
+    }
+
+    /// Give this environment and its clones a separate, initially empty verifier cache.
+    pub fn isolate_verifier_cache(&mut self) {
+        self.private_verifier = Some(Arc::new(std::sync::OnceLock::new()));
+    }
+
+    fn verifier_cache(&self) -> &VerifiedModuleCache {
+        match &self.private_verifier {
+            Some(cache) => cache.get_or_init(VerifiedModuleCache::empty),
+            None => &VERIFIED_MODULES_CACHE,
         }
     }
 
@@ -203,7 +219,8 @@ impl RuntimeEnvironment {
         // condition in concurrent replay where threads spanning an epoch boundary with a
         // verifier config change could skip verification.
         let cache_key = VerifierCacheKey::new(*module_hash, self.verifier_config_hash);
-        if !VERIFIED_MODULES_CACHE.contains(&cache_key) {
+        let cache = self.verifier_cache();
+        if !cache.contains(&cache_key) {
             let _timer =
                 VM_TIMER.timer_with_label("move_bytecode_verifier::verify_module_with_config");
 
@@ -216,7 +233,7 @@ impl RuntimeEnvironment {
                 compiled_module.as_ref(),
             )?;
             check_natives(compiled_module.as_ref())?;
-            VERIFIED_MODULES_CACHE.put(cache_key);
+            cache.put(cache_key);
         }
 
         Ok(LocallyVerifiedModule(compiled_module, module_size))
@@ -462,6 +479,7 @@ impl Clone for RuntimeEnvironment {
         Self {
             vm_config: self.vm_config.clone(),
             natives: self.natives.clone(),
+            private_verifier: self.private_verifier.clone(),
             verifier_config_hash: self.verifier_config_hash,
             struct_name_index_map: Arc::clone(&self.struct_name_index_map),
             ty_tag_cache: Arc::clone(&self.ty_tag_cache),
@@ -520,4 +538,26 @@ fn check_natives(module: &CompiledModule) -> VMResult<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn shadow_verifier_cache_ownership() {
+    let live = RuntimeEnvironment::new([]);
+    let mut replay = live.clone();
+    replay.isolate_verifier_cache();
+    let other = replay.clone();
+    assert!(!std::ptr::eq(
+        live.verifier_cache(),
+        replay.verifier_cache()
+    ));
+    assert!(std::ptr::eq(
+        other.verifier_cache(),
+        replay.verifier_cache()
+    ));
+    let mut reset = replay.clone();
+    reset.isolate_verifier_cache();
+    assert!(!std::ptr::eq(
+        reset.verifier_cache(),
+        replay.verifier_cache()
+    ));
 }

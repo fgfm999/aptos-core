@@ -70,8 +70,15 @@ pub struct ExecutionConfig {
     /// If enabled, runtime checks like paranoid type checks may be performed in parallel in post
     /// commit hook in Block-STM.
     pub async_runtime_checks: bool,
-    /// PFN observer only. Replay one in N blocks in an isolated process. Zero disables replay.
+    /// Explicit opt-in. A pre-existing subprocess sampling rate alone must not
+    /// enable a new execution path in the node process.
+    pub shadow_replay_enabled: bool,
+    /// PFN observer only. Start a replay window with probability 1/N. Zero disables replay.
     pub shadow_replay_sample_rate: u32,
+    /// Maximum BlockSTM workers for a shadow block.
+    pub shadow_replay_concurrency: u16,
+    /// Consecutive attempts per sample, including metadata-only blocks.
+    pub shadow_replay_window: u16,
     /// Enables pre-write optimization for parallel execution.
     pub enable_pre_write: bool,
 }
@@ -109,7 +116,10 @@ impl Default for ExecutionConfig {
             blockstm_v2_enabled: true,
             layout_caches_enabled: true,
             async_runtime_checks: false,
+            shadow_replay_enabled: false,
             shadow_replay_sample_rate: 0,
+            shadow_replay_concurrency: 2,
+            shadow_replay_window: 1,
             enable_pre_write: true,
         }
     }
@@ -181,6 +191,16 @@ impl ConfigSanitizer for ExecutionConfig {
     ) -> Result<(), Error> {
         let sanitizer_name = Self::get_sanitizer_name();
         let execution_config = &node_config.execution;
+
+        if execution_config.shadow_replay_enabled
+            && (execution_config.shadow_replay_concurrency == 0
+                || execution_config.shadow_replay_window == 0)
+        {
+            return Err(Error::ConfigSanitizerFailed(
+                sanitizer_name,
+                "shadow_replay_concurrency and shadow_replay_window must be positive".into(),
+            ));
+        }
 
         // If this is a mainnet node, ensure that additional verifiers are enabled
         if let Some(chain_id) = chain_id {
@@ -397,6 +417,24 @@ mod test {
         )
         .unwrap();
         assert!(!modified_config);
+    }
+
+    #[test]
+    fn shadow_replay_requires_opt_in_and_positive_limits() {
+        let mut config = NodeConfig::default();
+        config.execution = serde_yaml::from_str("shadow_replay_sample_rate: 128").unwrap();
+        assert!(!config.execution.shadow_replay_enabled);
+        assert_eq!(config.execution.shadow_replay_window, 1);
+        assert_eq!(config.execution.shadow_replay_concurrency, 2);
+        config.execution.shadow_replay_enabled = true;
+        let validate =
+            |config: &NodeConfig| ExecutionConfig::sanitize(config, NodeType::Validator, None);
+        validate(&config).unwrap();
+        config.execution.shadow_replay_concurrency = 0;
+        assert!(validate(&config).is_err());
+        config.execution.shadow_replay_concurrency = 2;
+        config.execution.shadow_replay_window = 0;
+        assert!(validate(&config).is_err());
     }
 
     #[test]

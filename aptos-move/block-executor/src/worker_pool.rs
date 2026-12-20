@@ -71,13 +71,19 @@ impl WorkerPool {
 
         // Build every task before sending any. If `Box::new` panics mid-loop (e.g. allocator OOM),
         // the partial `Vec` drops without anything being sent.
+        let shadow = aptos_vm_logging::is_shadow_execution();
         let mut tasks = Vec::with_capacity(num_tasks);
         for i in 0..num_tasks {
             let barrier = Arc::clone(&barrier);
             let panic_slot = Arc::clone(&panic_slot);
             tasks.push(Box::new(move || {
-                let result =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work_static(i)));
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if shadow {
+                        aptos_vm_logging::with_shadow_execution(|| work_static(i))
+                    } else {
+                        work_static(i)
+                    }
+                }));
                 // The path from here to `barrier.wait()` must be panic-free: a worker that skips
                 // the barrier would let the caller drop `work` while we still hold `work_static`.
                 if let Err(p) = result {
@@ -407,6 +413,15 @@ mod tests {
         for (i, out) in outputs.iter().enumerate() {
             assert_eq!(out.load(Ordering::Relaxed), inputs[i] + 1);
         }
+    }
+
+    #[test]
+    fn shadow_scope_follows_worker_tasks_only() {
+        let pool = WorkerPool::new();
+        aptos_vm_logging::with_shadow_execution(|| {
+            pool.scope(3, |_| assert!(aptos_vm_logging::is_shadow_execution()));
+        });
+        pool.scope(3, |_| assert!(!aptos_vm_logging::is_shadow_execution()));
     }
 
     #[test]

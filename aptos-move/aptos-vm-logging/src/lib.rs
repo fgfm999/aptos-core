@@ -61,6 +61,27 @@ impl SpeculativeEvent for VMLogEntry {
 static BUFFERED_LOG_EVENTS: Lazy<ArcSwapOption<SpeculativeEvents<VMLogEntry>>> =
     Lazy::new(|| ArcSwapOption::from(None));
 
+thread_local! {
+    static SHADOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The caller and each BlockSTM worker enter this scope separately. A reused
+/// pool thread must leave the scope even on unwind.
+pub fn with_shadow_execution<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHADOW.set(self.0);
+        }
+    }
+    let _restore = Restore(SHADOW.replace(true));
+    f()
+}
+
+pub fn is_shadow_execution() -> bool {
+    SHADOW.get()
+}
+
 static DISABLE_SPECULATION: AtomicBool = AtomicBool::new(false);
 
 /// Disables speculation, clears the BUFFERED_LOG_EVENTS and overrides the corresponding
@@ -81,6 +102,9 @@ fn speculation_disabled() -> bool {
 
 /// Initializes the storage of speculative logs for num_txns many transactions.
 pub fn init_speculative_logs(num_txns: usize) {
+    if is_shadow_execution() {
+        return;
+    }
     if !speculation_disabled() {
         // +1 for potential BlockEpilogue transaction.
         BUFFERED_LOG_EVENTS.swap(Some(Arc::new(SpeculativeEvents::new(num_txns + 1))));
@@ -91,6 +115,9 @@ pub fn init_speculative_logs(num_txns: usize) {
 /// to speculative buffer. Logs directly and logs a separate (new error) if the speculative
 /// events storage is not initialized or appropriately sized.
 pub fn speculative_log(level: Level, context: &AdapterLogSchema, message: String) {
+    if is_shadow_execution() {
+        return;
+    }
     let txn_idx = context.get_txn_idx();
 
     if !context.speculation_supported() || speculation_disabled() {
@@ -121,6 +148,9 @@ pub fn speculative_log(level: Level, context: &AdapterLogSchema, message: String
 /// log / event storage with None. Must be called after block execution is complete as it
 /// removes the storage from Arc.
 pub fn flush_speculative_logs(num_to_flush: usize) {
+    if is_shadow_execution() {
+        return;
+    }
     match BUFFERED_LOG_EVENTS.swap(None) {
         Some(log_events_ptr) => {
             match Arc::try_unwrap(log_events_ptr) {
@@ -144,6 +174,9 @@ pub fn flush_speculative_logs(num_to_flush: usize) {
 /// Clear speculative logs recorded for a specific transaction, useful when transaction
 /// execution fails validation and aborts - setting stage for the re-execution.
 pub fn clear_speculative_txn_logs(txn_idx: usize) {
+    if is_shadow_execution() {
+        return;
+    }
     if speculation_disabled() {
         return;
     }
@@ -219,4 +252,48 @@ macro_rules! speculative_trace {
             speculative_log(Level::Trace, $($args)+);
         }
     };
+}
+
+#[cfg(test)]
+mod shadow_tests {
+    use super::*;
+
+    #[test]
+    fn shadow_cannot_replace_or_clear_live_buffer() {
+        init_speculative_logs(3);
+        let original = BUFFERED_LOG_EVENTS.load_full().unwrap();
+        let errors = SPECULATIVE_LOGGING_ERRORS.get();
+        std::thread::spawn(|| {
+            with_shadow_execution(|| {
+                init_speculative_logs(1);
+                speculative_log(
+                    Level::Info,
+                    &AdapterLogSchema::new(aptos_types::state_store::StateViewId::Replay, 100),
+                    "ignored".into(),
+                );
+                clear_speculative_txn_logs(100);
+                flush_speculative_logs(0);
+            })
+        })
+        .join()
+        .unwrap();
+        assert!(Arc::ptr_eq(
+            &original,
+            &BUFFERED_LOG_EVENTS.load_full().unwrap()
+        ));
+        drop(original);
+        flush_speculative_logs(3);
+        assert_eq!(SPECULATIVE_LOGGING_ERRORS.get(), errors);
+    }
+
+    #[test]
+    fn shadow_scope_restores_thread_on_unwind() {
+        assert!(std::panic::catch_unwind(|| with_shadow_execution(|| {
+            with_shadow_execution(|| assert!(is_shadow_execution()));
+            assert!(is_shadow_execution());
+            panic!("test unwind");
+        }))
+        .is_err());
+        assert!(!is_shadow_execution());
+    }
 }

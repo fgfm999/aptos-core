@@ -262,6 +262,9 @@ where
         num_total: u32,
         num_workers: usize,
     ) {
+        if aptos_vm_logging::is_shadow_execution() {
+            return;
+        }
         let accumulated_effective_block_gas = self.get_effective_accumulated_block_gas();
         let accumulated_approx_output_size = self.get_accumulated_approx_output_size();
         let accumulated_raw_block_gas = self.accumulated_raw_block_gas;

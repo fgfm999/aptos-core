@@ -452,9 +452,16 @@ impl<
                 .features()
                 .is_mono_move_enabled();
         if is_mono_move {
+            if aptos_vm_logging::is_shadow_execution() {
+                return Err(BlockError::new(
+                    "Shadow replay does not support MonoMove".into(),
+                ));
+            }
             config.local.concurrency_level = 1;
         }
-        BLOCK_EXECUTOR_CONCURRENCY.set(config.local.concurrency_level as i64);
+        if !aptos_vm_logging::is_shadow_execution() {
+            BLOCK_EXECUTOR_CONCURRENCY.set(config.local.concurrency_level as i64);
+        }
 
         let ret = if is_mono_move {
             BlockExecutor::<

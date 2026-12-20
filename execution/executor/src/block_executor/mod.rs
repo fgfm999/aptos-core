@@ -49,15 +49,13 @@ use fail::fail_point;
 use std::{sync::Arc, time::Instant};
 
 pub mod block_tree;
-#[cfg(unix)]
-pub mod shadow;
+mod shadow;
 
 pub struct BlockExecutor<V> {
     pub db: DbReaderWriter,
     inner: RwLock<Option<BlockExecutorInner<V>>>,
     execution_lock: Mutex<()>,
     probe: Option<aptos_execution_probe::Publisher>,
-    #[cfg(unix)]
     replay: Option<Arc<shadow::Replay>>,
 }
 
@@ -71,7 +69,6 @@ where
             inner: RwLock::new(None),
             execution_lock: Mutex::new(()),
             probe: None,
-            #[cfg(unix)]
             replay: None,
         }
     }
@@ -82,9 +79,8 @@ where
     }
 
     pub fn with_shadow_replay(mut self, config: &aptos_config::config::ExecutionConfig) -> Self {
-        #[cfg(unix)]
-        if config.shadow_replay_sample_rate != 0 {
-            self.replay = Some(shadow::Replay::new(config.clone()));
+        if config.shadow_replay_enabled && config.shadow_replay_sample_rate != 0 {
+            self.replay = Some(shadow::Replay::new(config));
         }
         self
     }
@@ -116,7 +112,6 @@ where
         let _guard = CONCURRENCY_GAUGE.concurrency_with(&["block", "reset"]);
 
         let mut inner = self.inner.write();
-        #[cfg(unix)]
         if let Some(replay) = &self.replay {
             replay.invalidate();
         }
@@ -143,7 +138,6 @@ where
         let block_id = block.block_id;
         let inner = self.inner.read();
         let capture = self.probe.as_ref().and_then(|probe| probe.capture());
-        #[cfg(unix)]
         let mut captured = None;
         let output = inner
             .as_ref()
@@ -155,14 +149,12 @@ where
                 parent_block_id,
                 onchain_config,
                 capture.is_some(),
-                #[cfg(unix)]
                 self.replay.as_ref().map(|replay| (replay, &mut captured)),
             )?;
         drop(inner);
         if let (Some(probe), Some(generation), Some(output)) = (&self.probe, capture, output) {
             probe.publish(generation, block_id, parent_block_id, output);
         }
-        #[cfg(unix)]
         if let Some((job, expected)) = captured {
             drop(_guard);
             job.submit(expected);
@@ -203,8 +195,8 @@ where
         let epoch_boundary = ledger_info_with_sigs.ledger_info().ends_epoch();
         // Only epoch transitions serialize commit/root promotion against execution.
         // Ordinary commits keep their existing concurrency and IO path.
-        let _execution =
-            (epoch_boundary && self.probe.is_some()).then(|| self.execution_lock.lock());
+        let _execution = (epoch_boundary && (self.probe.is_some() || self.replay.is_some()))
+            .then(|| self.execution_lock.lock());
         let inner = self.inner.read();
         let inner = inner.as_ref().ok_or_else(|| ExecutorError::InternalError {
             error: "BlockExecutor is not reset".into(),
@@ -213,6 +205,9 @@ where
         let boundary_ledger = epoch_boundary.then(|| ledger_info_with_sigs.ledger_info().clone());
         inner.commit_ledger(ledger_info_with_sigs)?;
         if epoch_boundary && previous_root != Some(inner.committed_block_id()) {
+            if let Some(replay) = &self.replay {
+                replay.invalidate();
+            }
             if let Some(probe) = &self.probe {
                 probe.epoch_root(
                     boundary_ledger.as_ref().expect("epoch boundary ledger"),
@@ -227,7 +222,6 @@ where
         let _guard = CONCURRENCY_GAUGE.concurrency_with(&["block", "finish"]);
 
         let mut inner = self.inner.write();
-        #[cfg(unix)]
         if let Some(replay) = &self.replay {
             replay.invalidate();
         }
@@ -277,7 +271,7 @@ where
         parent_block_id: HashValue,
         onchain_config: BlockExecutorConfigFromOnchain,
         capture_probe: bool,
-        #[cfg(unix)] replay: Option<shadow::Hook<'_>>,
+        replay: Option<shadow::Hook<'_>>,
     ) -> ExecutorResult<Option<aptos_executor_types::execution_output::ExecutionOutput>> {
         let _timer = BLOCK_EXECUTION_WORKFLOW_WHOLE.start_timer();
         let ExecutableBlock {
@@ -350,7 +344,7 @@ where
                 )))
             });
 
-            #[cfg(unix)]
+            let observer = replay.as_ref().map(|(runner, _)| *runner);
             let job = replay.and_then(|(runner, slot)| {
                 runner
                     .capture(
@@ -360,15 +354,27 @@ where
                         &transactions,
                         &auxiliary_info,
                         || {
-                            Ok(CachedStateView::new(
+                            // Use the same frozen hot/persisted pair as the formal VM.
+                            // Each view keeps its own read set.
+                            let base = state_view.persisted_state();
+                            let current = state_view.current_state();
+                            anyhow::ensure!(
+                                current.is_descendant_of(base)
+                                    && base.can_be_delta_base_of(current),
+                                "stale parent"
+                            );
+                            Ok(CachedStateView::new_impl(
                                 StateViewId::BlockExecution { block_id },
                                 Arc::clone(&self.db.reader),
-                                parent_output.result_state().latest().clone(),
-                            )?)
+                                state_view.persisted_hot_state(),
+                                base.clone(),
+                                current.clone(),
+                            ))
                         },
                     )
                     .map(|capture| (capture, slot))
             });
+            let formal = observer.map(|runner| runner.enter_formal());
             let output = DoGetExecutionOutput::by_transaction_execution(
                 &self.block_executor,
                 transactions,
@@ -390,7 +396,7 @@ where
                 onchain_config,
                 TransactionSliceMetadata::block(parent_block_id, block_id),
             )?;
-            #[cfg(unix)]
+            drop(formal);
             if let Some((job, slot)) = job {
                 *slot = Some((job, output.clone()));
             }

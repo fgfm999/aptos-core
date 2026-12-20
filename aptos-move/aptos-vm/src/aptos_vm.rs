@@ -308,7 +308,11 @@ impl AptosVM {
         Self {
             is_simulation: false,
             env: env.clone(),
-            function_usage: get_function_usage_sink(),
+            function_usage: if aptos_vm_logging::is_shadow_execution() {
+                None
+            } else {
+                get_function_usage_sink()
+            },
             // There is no tracing by default because it can only be done if there is access to
             // Block-STM.
             async_runtime_checks_enabled: false,
@@ -3468,6 +3472,30 @@ pub struct AptosVMBlockExecutor {
     module_cache_manager: AptosModuleCacheManager,
 }
 
+/// A dedicated executor whose cache manager is never used by the live pipeline.
+pub struct ShadowBlockExecutor(AptosVMBlockExecutor);
+
+impl ShadowBlockExecutor {
+    pub fn new(concurrency: usize) -> Self {
+        let mut config = AptosVMBlockExecutor::default_local_config();
+        config.concurrency_level = concurrency.clamp(1, num_cpus::get());
+        Self(AptosVMBlockExecutor::new_with_local_config(config))
+    }
+
+    pub fn execute_block(
+        &self,
+        provider: &DefaultTxnProvider<SignatureVerifiedTransaction, AuxiliaryInfo>,
+        view: &(impl StateView + Sync),
+        config: BlockExecutorConfigFromOnchain,
+        metadata: TransactionSliceMetadata,
+    ) -> BlockExecutionResult<SignatureVerifiedTransaction, TransactionOutput> {
+        aptos_vm_logging::with_shadow_execution(|| {
+            self.0
+                .execute_block_with_config(provider, view, config, metadata)
+        })
+    }
+}
+
 impl AptosVMBlockExecutor {
     /// Builds the local execution config from process-global VM settings.
     fn default_local_config() -> BlockExecutorLocalConfig {
@@ -3527,7 +3555,7 @@ impl AptosVMBlockExecutor {
             transaction_slice_metadata,
             None,
         );
-        if result.is_ok() {
+        if result.is_ok() && !aptos_vm_logging::is_shadow_execution() {
             // Record the histogram count for transactions per block.
             BLOCK_TRANSACTION_COUNT.observe(num_txns as f64);
         }

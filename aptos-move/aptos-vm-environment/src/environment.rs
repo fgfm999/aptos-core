@@ -70,6 +70,14 @@ impl AptosEnvironment {
         Self(TriompheArc::new(env))
     }
 
+    /// Block execution with independent module verification cache lifetime.
+    pub fn new_for_shadow_replay(state_view: &impl StateView) -> Self {
+        let mut env =
+            Environment::new(state_view, false, None).try_enable_delayed_field_optimization();
+        env.runtime_environment.isolate_verifier_cache();
+        Self(TriompheArc::new(env))
+    }
+
     /// Returns the [ChainId] used by this environment.
     #[inline]
     pub fn chain_id(&self) -> ChainId {
