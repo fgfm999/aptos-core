@@ -40,6 +40,8 @@ pub enum ShadowReplayMode {
     Replay,
     /// PFN Observer input diagnostics only. Never executes a prediction.
     PayloadPrepare,
+    /// PFN-only isolated execution, never publish or commit.
+    PayloadExecute,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
@@ -83,6 +85,8 @@ pub struct ExecutionConfig {
     /// enable a new execution path in the node process.
     pub shadow_replay_enabled: bool,
     pub shadow_replay_mode: ShadowReplayMode,
+    /// Optional explicit Probe subscription JSON for diagnostic BCS comparison.
+    pub shadow_probe_filter_json: Option<String>,
     /// PFN observer only. Start a replay window with probability 1/N. Zero disables replay.
     pub shadow_replay_sample_rate: u32,
     /// Maximum BlockSTM workers for a shadow block.
@@ -132,6 +136,7 @@ impl Default for ExecutionConfig {
             async_runtime_checks: false,
             shadow_replay_enabled: false,
             shadow_replay_mode: ShadowReplayMode::Replay,
+            shadow_probe_filter_json: None,
             shadow_replay_sample_rate: 0,
             shadow_replay_concurrency: 2,
             shadow_replay_window: 1,
@@ -451,9 +456,10 @@ mod test {
         let d2a: ExecutionConfig =
             serde_yaml::from_str("shadow_replay_mode: payload_prepare").unwrap();
         assert_eq!(d2a.shadow_replay_mode, ShadowReplayMode::PayloadPrepare);
-        assert!(
-            serde_yaml::from_str::<ExecutionConfig>("shadow_replay_mode: payload_execute").is_err()
-        );
+        let d2b: ExecutionConfig =
+            serde_yaml::from_str("shadow_replay_mode: payload_execute").unwrap();
+        assert_eq!(d2b.shadow_replay_mode, ShadowReplayMode::PayloadExecute);
+        assert!(d2b.shadow_probe_filter_json.is_none());
         assert_eq!(config.execution.shadow_replay_window, 1);
         assert_eq!(config.execution.shadow_replay_concurrency, 2);
         config.execution.shadow_replay_enabled = true;

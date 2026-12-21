@@ -5,6 +5,7 @@
 //! view of the formal block's parent. Never insert replay output into the tree,
 //! publish it, or call ledger/state-update workflows on the replay thread.
 
+pub(super) mod prediction;
 use anyhow::{ensure, Result};
 use aptos_block_executor::shadow_timing::{self, ShadowTiming};
 use aptos_block_executor::txn_provider::{default::DefaultTxnProvider, TxnProvider};
@@ -118,6 +119,26 @@ impl Engine {
         generation: u64,
         concurrency: usize,
     ) -> Result<(Output, bool)> {
+        let (output, consecutive, _) = self
+            .execute_if(
+                input,
+                view,
+                generation,
+                concurrency,
+                || Some(Instant::now()),
+            )?
+            .ok_or_else(|| anyhow::anyhow!("replay unexpectedly cancelled"))?;
+        Ok((output, consecutive))
+    }
+
+    fn execute_if(
+        &mut self,
+        input: &Input,
+        view: &(impl StateView + Sync),
+        generation: u64,
+        concurrency: usize,
+        admit: impl FnOnce() -> Option<Instant>,
+    ) -> Result<Option<(Output, bool, Instant)>> {
         let cached = self
             .cached
             .take()
@@ -130,7 +151,9 @@ impl Engine {
         };
         // Discard any partial measurements from an earlier failed call.
         shadow_timing::take();
-        let start = Instant::now();
+        let Some(start) = admit() else {
+            return Ok(None);
+        };
         let (mut outputs, epilogue) = executor
             .execute_block(
                 &input.provider,
@@ -146,7 +169,7 @@ impl Engine {
             }
         }
         self.cached = Some((generation, input.epoch, input.block, executor));
-        Ok((
+        Ok(Some((
             Output {
                 outputs,
                 epilogue: epilogue.map(|txn| txn.into_inner()),
@@ -154,7 +177,8 @@ impl Engine {
                 phases: shadow_timing::take(),
             },
             consecutive,
-        ))
+            start,
+        )))
     }
 }
 
@@ -889,7 +913,39 @@ mod tests {
         assert!(executor
             .shadow_parent_view(gen_block_id(99), generation)
             .is_none());
-        drop(parent_view);
+        let mut predictor = prediction::PredictionVm::default();
+        let candidate_input = || prediction::PredictionInput {
+            block: id,
+            parent,
+            epoch: 1,
+            generation,
+            version: formal.first_version,
+            config,
+            txns: job.input.provider.get_txns().clone(),
+            aux: first_aux.clone(),
+        };
+        assert!(predictor
+            .run(candidate_input(), parent_view, 1, || None)
+            .unwrap()
+            .is_none());
+        let mut candidate = predictor
+            .run(
+                candidate_input(),
+                executor.shadow_parent_view(parent, generation).unwrap(),
+                1,
+                || Some(Instant::now()),
+            )
+            .unwrap()
+            .unwrap();
+        let comparison = candidate
+            .compare(&executor.shadow_output(id, generation).unwrap(), None)
+            .unwrap();
+        assert!(comparison.full && comparison.metadata && comparison.epilogue);
+        assert!(comparison.user_diff.is_none() && comparison.bcs_match);
+        assert_eq!(comparison.bot_match, None);
+        assert_eq!(candidate.depth, 1);
+        candidate.allow_cache_reuse();
+        candidate.check_differences(&formal);
         assert_eq!(formal.to_discard.len(), 1);
         assert!(formal.to_commit.transaction_outputs[1]
             .status()

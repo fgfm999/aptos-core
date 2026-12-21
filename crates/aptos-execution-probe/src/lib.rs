@@ -194,7 +194,27 @@ pub struct Publisher {
     hub: Arc<Hub>,
     sequence: Arc<AtomicU64>,
 }
+/// Immutable filter for local diagnostics. Does not register a subscriber.
+pub struct DiagnosticFilter(filter::RawFilter);
+impl DiagnosticFilter {
+    pub fn matches(
+        &self,
+        txn: &aptos_types::transaction::SignedTransaction,
+        output: &aptos_types::transaction::TransactionOutput,
+    ) -> bool {
+        self.0.matches(txn, output)
+    }
+}
+
 impl Publisher {
+    pub fn diagnostic_filter(&self, json: &str) -> anyhow::Result<DiagnosticFilter> {
+        let (requested, _) = filter::RawFilter::compile_subscription(json)?;
+        Ok(DiagnosticFilter(match self.hub.filter.clone() {
+            Some(startup) => filter::RawFilter::And(vec![startup, requested]),
+            None => requested,
+        }))
+    }
+
     pub fn interested(&self) -> bool {
         self.hub.active_feeds.load(Ordering::Relaxed) > 0
     }

@@ -1,8 +1,9 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! D2a: measure preparation against the independent, later formal input.
-//! Never construct a consensus Block, execute a prediction, or publish to Probe.
+//! D2a prepares inputs. D2b additionally executes a private prediction.
+//! Neither mode publishes to Probe or inserts a prediction into the formal tree.
+mod execute;
 use super::prediction::{delta, Prediction, Rules};
 use crate::{
     consensus_observer::network::observer_message::BlockPayload,
@@ -44,6 +45,7 @@ const WAIT: Duration = Duration::from_millis(150);
 static SERVICE: OnceCell<Service> = OnceCell::new();
 
 struct Service {
+    worker: Option<execute::Worker>,
     executor: Weak<Executor>,
     rate: u32,
     width: u16,
@@ -156,11 +158,20 @@ impl State {
 pub(crate) fn install(config: &ExecutionConfig, executor: &Arc<Executor>) {
     if !config.shadow_replay_enabled
         || config.shadow_replay_sample_rate == 0
-        || config.shadow_replay_mode != ShadowReplayMode::PayloadPrepare
+        || config.shadow_replay_mode == ShadowReplayMode::Replay
     {
         return;
     }
+    let (mode, worker) = if config.shadow_replay_mode == ShadowReplayMode::PayloadExecute {
+        let Some(worker) = execute::Worker::new(config, executor) else {
+            return;
+        };
+        ("payload_execute", Some(worker))
+    } else {
+        ("payload_prepare", None)
+    };
     let service = Service {
+        worker,
         executor: Arc::downgrade(executor),
         rate: config.shadow_replay_sample_rate,
         width: config.shadow_replay_window.max(1),
@@ -169,8 +180,10 @@ pub(crate) fn install(config: &ExecutionConfig, executor: &Arc<Executor>) {
         state: Mutex::new(State::default()),
     };
     if SERVICE.set(service).is_ok() {
-        info!("OBSERVER_D2_CONFIG mode=payload_prepare sample_rate={} window={} max_pending=8 wait_ms=150",
-            config.shadow_replay_sample_rate, config.shadow_replay_window);
+        info!(
+            "OBSERVER_D2_CONFIG mode={} sample_rate={} window={} max_pending=8 wait_ms=150",
+            mode, config.shadow_replay_sample_rate, config.shadow_replay_window
+        );
     }
 }
 
@@ -236,6 +249,7 @@ struct Sample {
 }
 
 struct Prepared {
+    ticket: Mutex<Option<Outcome<execute::Ticket>>>,
     ready: Instant,
     parent_done: Instant,
     shuffle_done: Instant,
@@ -418,7 +432,6 @@ async fn prepare(
         .clone()
         .ok_or("no_parent")?;
     tokio::task::spawn_blocking(move || {
-        let _permit = permit;
         let template = parent.template.ok_or("no_v3_template")?;
         let (metadata, proposer) = metadata(&epoch, &sample, &template)?;
         let executor = SERVICE
@@ -466,7 +479,8 @@ async fn prepare(
         users.insert(0, Verified::from(Transaction::from(metadata)));
         let aux = build_auxiliary_info(&users, epoch.aux_version, Some(proposer));
         let header = Header::from_txn(&users[0]).ok_or("metadata")?;
-        let config = encode_config(epoch.config.with_block_gas_limit_override(sample.gas))?;
+        let onchain = epoch.config.with_block_gas_limit_override(sample.gas);
+        let config = encode_config(onchain)?;
         if executor.shadow_generation() != sample.tree {
             return Err("reset");
         }
@@ -474,7 +488,25 @@ async fn prepare(
         if ready.duration_since(sample.received) > WAIT {
             return Err("prepare_timeout");
         }
+        let identities = identity(&users[1..]);
+        let ticket = SERVICE.get().and_then(|s| s.worker.as_ref()).map(|worker| {
+            worker.submit(
+                &sample,
+                aptos_executor::block_executor::PredictionInput {
+                    block: sample.id,
+                    parent: template.id,
+                    epoch: epoch.number,
+                    generation: 0,
+                    version,
+                    config: onchain,
+                    txns: users,
+                    aux: aux.clone(),
+                },
+                permit,
+            )
+        });
         Ok(Prepared {
+            ticket: Mutex::new(ticket),
             ready,
             parent_done: parent.done,
             shuffle_done,
@@ -483,7 +515,7 @@ async fn prepare(
             snapshot_ready,
             version,
             header,
-            users: identity(&users[1..]),
+            users: identities,
             aux,
             config,
         })
@@ -658,84 +690,118 @@ impl Formal {
             } else {
                 "missing_payload"
             }));
-        tokio::task::spawn_blocking(move || {
-            let _report_permit = report_permit;
-            let mut row = serde_json::json!({
-                "generation":self.generation,"tree_generation":self.tree,"epoch":epoch,"round":round,
-                "block_id":id.to_hex(),"parent_id":parent.to_hex(),"window_id":window,"window_pos":pos,
-                "user_count":count,"validator_count":validators,"variant":self.variant,
-                "randomness_present":self.header.as_ref().map(|m|m.random),
-                "decryption_present":self.header.as_ref().map(|m|m.decryption),
-                "failed_authors":self.header.as_ref().map(|m|m.failed),
-                "formal_us":delta(done,start),"result":result.err().unwrap_or("unsupported_actual")
-            });
-            if let Some(s) = sample {
-                let time = |t| delta(t, s.received);
-                let parent_match = s.parent == Some(parent);
-                let limit_match = limit == Some(s.limit);
-                let gas_match = gas == s.gas;
-                let timing = serde_json::json!({
-                    "verified_us":time(s.verified),"order_us":order.map(time),"start_us":time(start),
-                    "done_us":time(done),"parent_match":parent_match,
-                    "limit_match":limit_match,"gas_match":gas_match
+        let formal = service
+            .worker
+            .as_ref()
+            .and_then(|_| executor.shadow_output(id, self.tree));
+        tokio::spawn(async move {
+            // Formal execution never waits on a prediction. Only this bounded
+            // reporting task joins the two possible arrival orders.
+            let pending = match (&service.worker, &sample, result) {
+                (Some(_), Some(s), Ok(())) => execute::receive(s).await,
+                (_, _, Err(reason)) => Err(reason),
+                _ => Err("disabled"),
+            };
+            tokio::task::spawn_blocking(move || {
+                let _report_permit = report_permit;
+                let mut row = serde_json::json!({
+                    "generation":self.generation,"tree_generation":self.tree,"epoch":epoch,"round":round,
+                    "block_id":id.to_hex(),"parent_id":parent.to_hex(),"window_id":window,"window_pos":pos,
+                    "user_count":count,"validator_count":validators,"variant":self.variant,
+                    "randomness_present":self.header.as_ref().map(|m|m.random),
+                    "decryption_present":self.header.as_ref().map(|m|m.decryption),
+                    "failed_authors":self.header.as_ref().map(|m|m.failed),
+                    "formal_us":delta(done,start),"result":result.err().unwrap_or("unsupported_actual")
                 });
-                merge(&mut row, timing);
-                if let (Ok(()), Some(Ok(p))) = (result, s.result.get()) {
-                    let before = order.is_some_and(|o| p.ready < o);
-                    let order_match = p.users.iter().map(|t| t.0).eq(actual.iter().map(|t| t.0))
-                        && actual.len() == count;
-                    let signatures_match = order_match && p.users == actual;
-                    let version_match = version == Some(p.version);
-                    let config_match =
-                        encode_config(self.config).is_ok_and(|bytes| p.config == bytes);
-                    let persisted_match = p.aux.len() == self.aux.len()
-                        && p.aux
-                            .iter()
-                            .zip(&self.aux)
-                            .all(|(a, b)| a.persisted_info() == b.persisted_info());
-                    let proposer_index_match = p.aux.len() == self.aux.len()
-                        && p.aux.iter().zip(&self.aux).all(|(a, b)| {
-                            a.ephemeral_info().as_ref().map(|v| v.proposer_index)
-                                == b.ephemeral_info().as_ref().map(|v| v.proposer_index)
-                        });
-                    let header = self.header.as_ref();
-                    let author = header.is_some_and(|h| h.proposer == p.header.proposer);
-                    let votes = header.is_some_and(|h| h.votes == p.header.votes);
-                    let fields = header.is_some_and(|h| {
-                        h.timestamp == p.header.timestamp
-                            && h.id == p.header.id
-                            && h.round == p.header.round
-                            && h.epoch == p.header.epoch
+                if let Some(s) = &sample {
+                    let time = |t| delta(t, s.received);
+                    let parent_match = s.parent == Some(parent);
+                    let limit_match = limit == Some(s.limit);
+                    let gas_match = gas == s.gas;
+                    let timing = serde_json::json!({
+                        "verified_us":time(s.verified),"order_us":order.map(time),"start_us":time(start),
+                        "done_us":time(done),"parent_match":parent_match,
+                        "limit_match":limit_match,"gas_match":gas_match
                     });
-                    let supported = validators == 0
-                        && header.is_some_and(|h| !h.random && !h.decryption && !h.failed);
-                    let compatible = parent_match
-                        && limit_match
-                        && gas_match
-                        && signatures_match
-                        && version_match
-                        && config_match
-                        && persisted_match
-                        && fields;
-                    let exact = compatible && supported && author && votes && proposer_index_match;
-                    let status = classify(supported, compatible, exact, order, p.ready);
-                    merge(
-                        &mut row,
-                        serde_json::json!({
-                            "result":status,"ready_us":time(p.ready),"parent_done_us":time(p.parent_done),
-                            "snapshot_ready_us":time(p.snapshot_ready),"prepare_queue_us":delta(p.prepare_start,s.verified),
-                            "shuffle_done_us":time(p.shuffle_done),"sig_verify_us":delta(p.sig_done,p.shuffle_done),
-                            "sig_done_us":time(p.sig_done),"lead_start_us":delta(start,p.ready),
-                            "lead_order_us":order.map(|o|delta(o,p.ready)),"budget_us":delta(done,p.ready),
-                            "before_order":before,"order_match":order_match,"signatures_match":signatures_match,
-                            "version_match":version_match,"config_match":config_match,"persisted_match":persisted_match,
-                            "proposer_index_match":proposer_index_match,"author_match":author,"votes_match":votes,
-                            "header_fields_match":fields,"exact":exact,"compatible":compatible
-                        }),
-                    );
+                    merge(&mut row, timing);
+                    if let (Ok(()), Some(Ok(p))) = (result, s.result.get()) {
+                        let before = order.is_some_and(|o| p.ready < o);
+                        let order_match =
+                            p.users.iter().map(|t| t.0).eq(actual.iter().map(|t| t.0))
+                                && actual.len() == count;
+                        let signatures_match = order_match && p.users == actual;
+                        let version_match = version == Some(p.version);
+                        let config_match =
+                            encode_config(self.config).is_ok_and(|bytes| p.config == bytes);
+                        let persisted_match = p.aux.len() == self.aux.len()
+                            && p.aux
+                                .iter()
+                                .zip(&self.aux)
+                                .all(|(a, b)| a.persisted_info() == b.persisted_info());
+                        let proposer_index_match = p.aux.len() == self.aux.len()
+                            && p.aux.iter().zip(&self.aux).all(|(a, b)| {
+                                a.ephemeral_info().as_ref().map(|v| v.proposer_index)
+                                    == b.ephemeral_info().as_ref().map(|v| v.proposer_index)
+                            });
+                        let header = self.header.as_ref();
+                        let author = header.is_some_and(|h| h.proposer == p.header.proposer);
+                        let votes = header.is_some_and(|h| h.votes == p.header.votes);
+                        let fields = header.is_some_and(|h| {
+                            h.timestamp == p.header.timestamp
+                                && h.id == p.header.id
+                                && h.round == p.header.round
+                                && h.epoch == p.header.epoch
+                        });
+                        let supported = validators == 0
+                            && header.is_some_and(|h| !h.random && !h.decryption && !h.failed);
+                        let compatible = parent_match
+                            && limit_match
+                            && gas_match
+                            && signatures_match
+                            && version_match
+                            && config_match
+                            && persisted_match
+                            && fields;
+                        let exact =
+                            compatible && supported && author && votes && proposer_index_match;
+                        let status = classify(supported, compatible, exact, order, p.ready);
+                        merge(
+                            &mut row,
+                            serde_json::json!({
+                                "result":status,"ready_us":time(p.ready),"parent_done_us":time(p.parent_done),
+                                "snapshot_ready_us":time(p.snapshot_ready),"prepare_queue_us":delta(p.prepare_start,s.verified),
+                                "shuffle_done_us":time(p.shuffle_done),"sig_verify_us":delta(p.sig_done,p.shuffle_done),
+                                "sig_done_us":time(p.sig_done),"lead_start_us":delta(start,p.ready),
+                                "lead_order_us":order.map(|o|delta(o,p.ready)),"budget_us":delta(done,p.ready),
+                                "before_order":before,"order_match":order_match,"signatures_match":signatures_match,
+                                "version_match":version_match,"config_match":config_match,"persisted_match":persisted_match,
+                                "proposer_index_match":proposer_index_match,"author_match":author,"votes_match":votes,
+                                "header_fields_match":fields,"exact":exact,"compatible":compatible
+                            }),
+                        );
+                    }
                 }
-            }
-            info!("OBSERVER_D2 {}", row);
+                if let Some(worker) = &service.worker {
+                    row["bot_count"] = serde_json::json!(worker.formal_count(formal.as_ref()));
+                    let status = match &sample {
+                        Some(s) => worker
+                            .compare(
+                                &mut row,
+                                pending,
+                                formal,
+                                s,
+                                self.generation,
+                                order,
+                                start,
+                                done,
+                            )
+                            .unwrap_or_else(|e| e),
+                        None => "missing_payload",
+                    };
+                    row["execution"] = serde_json::json!(status);
+                }
+                info!("OBSERVER_D2 {}", row);
+            });
         });
     }
 }

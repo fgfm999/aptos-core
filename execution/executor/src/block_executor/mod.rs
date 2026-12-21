@@ -56,6 +56,7 @@ use std::{
 
 pub mod block_tree;
 mod shadow;
+pub use shadow::prediction::{Candidate, Comparison, PredictionInput, PredictionVm};
 
 pub struct BlockExecutor<V> {
     pub db: DbReaderWriter,
@@ -100,7 +101,22 @@ where
         self.shadow_generation.load(Ordering::Acquire)
     }
 
-    /// D2a only. Never initialize, promote, or advance the live tree from a prediction.
+    pub fn shadow_filter(&self, json: &str) -> Option<aptos_execution_probe::DiagnosticFilter> {
+        self.probe.as_ref()?.diagnostic_filter(json).ok()
+    }
+
+    pub fn shadow_output(
+        &self,
+        id: HashValue,
+        generation: u64,
+    ) -> Option<aptos_executor_types::execution_output::ExecutionOutput> {
+        let inner = self.inner.inner().try_read().ok()?;
+        let block = inner.as_ref()?.block_tree.get_block(id).ok()?;
+        (self.shadow_generation() == generation && !block.output.has_reconfiguration())
+            .then(|| block.output.execution_output.clone())
+    }
+
+    /// D2 only. Never initialize, promote, or advance the live tree from a prediction.
     pub fn shadow_parent_view(
         &self,
         parent: HashValue,

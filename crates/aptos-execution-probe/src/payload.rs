@@ -114,7 +114,7 @@ impl DataContext {
     }
 }
 
-fn convert_bcs_one(
+pub fn convert_bcs_one(
     id: &TransactionId,
     transaction: &aptos_types::transaction::Transaction,
     output: &TransactionOutput,
