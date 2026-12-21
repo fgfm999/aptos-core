@@ -58,20 +58,53 @@ struct Output {
 #[derive(Default)]
 struct Engine {
     timeout_generation: u64,
+    last_window: Option<u64>,
+    failed_window: Option<u64>,
     timeouts: u16,
     cached: Option<(u64, u64, HashValue, ShadowBlockExecutor)>,
 }
 
 impl Engine {
-    fn record_timeout(&mut self, runner: &Replay, block: HashValue) -> bool {
+    // A healthy prefix does not prove a window succeeded. Wait until its
+    // final block or the next window before breaking the timeout streak.
+    fn begin_window(&mut self, generation: u64, id: u64) -> bool {
+        if self.timeout_generation != generation {
+            self.timeout_generation = generation;
+            self.timeouts = 0;
+            self.last_window = None;
+            self.failed_window = None;
+        }
+        if self.failed_window == Some(id) {
+            return false;
+        }
+        if self.last_window != Some(id) {
+            if self.last_window != self.failed_window {
+                self.timeouts = 0;
+            }
+            self.last_window = Some(id);
+        }
+        true
+    }
+
+    fn record_timeout(&mut self, runner: &Replay, block: HashValue, window: Window) -> bool {
+        // Drop only the unissued tail of this window. The producer may
+        // already be capturing the next one while this VM was running.
+        {
+            let mut sampler = runner.sampler.lock();
+            if sampler.id == window.id {
+                sampler.remaining = 0;
+            }
+        }
+        self.failed_window = Some(window.id);
         self.cached = None;
         self.timeouts = self.timeouts.saturating_add(1);
         let stop = self.timeouts >= runner.timeout_limit;
         if stop {
             runner.stopped.store(true, Ordering::Release);
             warn!(
-                "OBSERVER_SHADOW_STOP block={} reason=snapshot_timeout streak={}",
+                "OBSERVER_SHADOW_STOP block={} reason=snapshot_timeout window_id={} streak={}",
                 block.to_hex(),
+                window.id,
                 self.timeouts
             );
         }
@@ -213,6 +246,18 @@ impl Drop for Formal<'_> {
     }
 }
 
+#[derive(Default)]
+struct Sampler {
+    id: u64,
+    remaining: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Window {
+    id: u64,
+    position: u16,
+}
+
 pub(super) struct Replay {
     hold_budget: Duration,
     timeout_limit: u16,
@@ -222,7 +267,7 @@ pub(super) struct Replay {
     consecutive_matches: AtomicU64,
     rate: u32,
     window: u16,
-    remaining: Mutex<u16>,
+    sampler: Mutex<Sampler>,
     queue: mpsc::SyncSender<(Capture, ExecutionOutput, Instant)>,
     capacity: usize,
     in_flight: AtomicUsize,
@@ -240,6 +285,7 @@ impl Drop for Permit {
 
 pub(super) struct Capture {
     permit: Permit,
+    window: Window,
     generation: u64,
     input: Input,
     view: CachedStateView,
@@ -265,7 +311,7 @@ impl Replay {
             warn!("OBSERVER_SHADOW result=spawn_error reason={}", error);
         }
         if worker.is_ok() {
-            info!("OBSERVER_SHADOW_CONFIG mode=in_process sample_rate={} window={} requested_concurrency={} hold_budget_ms={} timeout_limit={} capacity={}",
+            info!("OBSERVER_SHADOW_CONFIG mode=in_process sample_rate={} window={} requested_concurrency={} hold_budget_ms={} timeout_limit={} capacity={} timeout_unit=window",
                 config.shadow_replay_sample_rate, config.shadow_replay_window, concurrency, hold_budget.as_millis(), config.shadow_replay_timeout_limit, capacity);
         }
         Arc::new(Self {
@@ -277,7 +323,7 @@ impl Replay {
             consecutive_matches: AtomicU64::new(0),
             rate: config.shadow_replay_sample_rate,
             window: config.shadow_replay_window.max(1),
-            remaining: Mutex::new(0),
+            sampler: Mutex::new(Sampler::default()),
             queue,
             capacity,
             in_flight: AtomicUsize::new(0),
@@ -294,25 +340,28 @@ impl Replay {
 
     pub(super) fn invalidate(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        *self.remaining.lock() = 0;
+        self.sampler.lock().remaining = 0;
     }
 
-    fn sampled(&self, block: HashValue) -> bool {
+    fn sampled(&self, block: HashValue) -> Option<Window> {
         if self.rate == 0 || self.stopped.load(Ordering::Acquire) {
-            return false;
+            return None;
         }
-        let mut remaining = self.remaining.lock();
-        if *remaining != 0 {
-            *remaining -= 1;
-            return true;
+        let mut sampler = self.sampler.lock();
+        if sampler.remaining == 0 {
+            let mut bytes = [0; 4];
+            bytes.copy_from_slice(&block.as_ref()[..4]);
+            if u32::from_le_bytes(bytes) % self.rate != 0 {
+                return None;
+            }
+            sampler.id += 1;
+            sampler.remaining = self.window;
         }
-        let mut bytes = [0; 4];
-        bytes.copy_from_slice(&block.as_ref()[..4]);
-        if u32::from_le_bytes(bytes) % self.rate != 0 {
-            return false;
-        }
-        *remaining = self.window - 1;
-        true
+        sampler.remaining -= 1;
+        Some(Window {
+            id: sampler.id,
+            position: self.window - sampler.remaining,
+        })
     }
 
     // Includes snapshots being captured, waiting and running. Release on every
@@ -335,17 +384,17 @@ impl Replay {
         aux: &[AuxiliaryInfo],
         snapshot: impl FnOnce() -> Result<CachedStateView>,
     ) -> Option<Capture> {
-        if !self.sampled(block) {
-            return None;
-        }
+        let window = self.sampled(block)?;
         let captured = Instant::now();
         let ExecutableTransactions::Unsharded(txns) = txns else {
             return None;
         };
         if txns.len() != aux.len() {
             warn!(
-                "OBSERVER_SHADOW block={} result=invalid_aux",
-                block.to_hex()
+                "OBSERVER_SHADOW block={} result=invalid_aux window_id={} window_pos={}",
+                block.to_hex(),
+                window.id,
+                window.position
             );
             return None;
         }
@@ -354,8 +403,10 @@ impl Replay {
             Transaction::BlockMetadataExt(m) => m.epoch(),
             _ => {
                 info!(
-                    "OBSERVER_SHADOW block={} result=no_metadata",
-                    block.to_hex()
+                    "OBSERVER_SHADOW block={} result=no_metadata window_id={} window_pos={}",
+                    block.to_hex(),
+                    window.id,
+                    window.position
                 );
                 return None;
             },
@@ -364,28 +415,50 @@ impl Replay {
             .iter()
             .filter_map(|t| t.borrow_into_inner().try_as_signed_user_txn());
         if users.clone().next().is_none() && self.window == 1 && self.rate != 1 {
-            info!("OBSERVER_SHADOW block={} result=empty", block.to_hex());
+            info!(
+                "OBSERVER_SHADOW block={} result=empty window_id={} window_pos={}",
+                block.to_hex(),
+                window.id,
+                window.position
+            );
             return None;
         }
         if users.clone().any(|t| t.is_encrypted_txn()) {
-            info!("OBSERVER_SHADOW block={} result=encrypted", block.to_hex());
+            info!(
+                "OBSERVER_SHADOW block={} result=encrypted window_id={} window_pos={}",
+                block.to_hex(),
+                window.id,
+                window.position
+            );
             return None;
         }
         if txns.len() > 130
             || users.clone().count() > 128
             || users.map(|t| t.txn_bytes_len()).sum::<usize>() > 2 << 20
         {
-            info!("OBSERVER_SHADOW block={} result=oversize", block.to_hex());
+            info!(
+                "OBSERVER_SHADOW block={} result=oversize window_id={} window_pos={}",
+                block.to_hex(),
+                window.id,
+                window.position
+            );
             return None;
         }
         let Some(permit) = self.reserve() else {
-            info!("OBSERVER_SHADOW block={} result=busy", block.to_hex());
+            info!(
+                "OBSERVER_SHADOW block={} result=busy window_id={} window_pos={}",
+                block.to_hex(),
+                window.id,
+                window.position
+            );
             return None;
         };
         let Ok(view) = snapshot() else {
             warn!(
-                "OBSERVER_SHADOW block={} result=snapshot_error",
-                block.to_hex()
+                "OBSERVER_SHADOW block={} result=snapshot_error window_id={} window_pos={}",
+                block.to_hex(),
+                window.id,
+                window.position
             );
             return None;
         };
@@ -399,6 +472,7 @@ impl Replay {
         };
         Some(Capture {
             permit,
+            window,
             generation: self.generation.load(Ordering::Acquire),
             input,
             view,
@@ -434,6 +508,7 @@ impl Capture {
     ) {
         let Self {
             permit,
+            window,
             generation,
             input,
             view,
@@ -445,25 +520,38 @@ impl Capture {
         let start = Instant::now();
         let stale = || runner.generation.load(Ordering::Acquire) != generation;
         if runner.stopped.load(Ordering::Acquire) {
-            info!("OBSERVER_SHADOW block={} result=cancelled", block.to_hex());
+            info!(
+                "OBSERVER_SHADOW block={} result=cancelled window_id={} window_pos={}",
+                block.to_hex(),
+                window.id,
+                window.position
+            );
             return;
-        }
-        if engine.timeout_generation != generation {
-            engine.timeout_generation = generation;
-            engine.timeouts = 0;
         }
         if stale() || formal.next_epoch_state.is_some() {
             engine.timeouts = 0;
             engine.cached = None;
-            info!("OBSERVER_SHADOW block={} result=reset", block.to_hex());
+            info!(
+                "OBSERVER_SHADOW block={} result=reset window_id={} window_pos={}",
+                block.to_hex(),
+                window.id,
+                window.position
+            );
+            return;
+        }
+        // The queue is FIFO. Siblings of an expired snapshot share its
+        // backlog, so release them without re-entering a cold VM.
+        if !engine.begin_window(generation, window.id) {
+            info!("OBSERVER_SHADOW block={} result=cancelled reason=window_timeout window_id={} window_pos={}",
+                block.to_hex(), window.id, window.position);
             return;
         }
         if captured.elapsed() > runner.hold_budget {
             drop(view);
             let held = captured.elapsed();
-            let stopped = engine.record_timeout(runner, block);
-            warn!("OBSERVER_SHADOW block={} result=timeout stopped={} streak={} stage=before_vm snapshot_hold_us={} queue_us={}",
-                block.to_hex(), stopped, engine.timeouts, held.as_micros(), start.duration_since(queued).as_micros());
+            let stopped = engine.record_timeout(runner, block, window);
+            warn!("OBSERVER_SHADOW block={} result=timeout stopped={} streak={} stage=before_vm snapshot_hold_us={} queue_us={} window_id={} window_pos={}",
+                block.to_hex(), stopped, engine.timeouts, held.as_micros(), start.duration_since(queued).as_micros(), window.id, window.position);
             return;
         }
         let active = runner.activity.lock().elapsed();
@@ -474,7 +562,12 @@ impl Capture {
         let replay_us = start.elapsed().as_micros();
         if stale() {
             engine.cached = None;
-            info!("OBSERVER_SHADOW block={} result=reset", block.to_hex());
+            info!(
+                "OBSERVER_SHADOW block={} result=reset window_id={} window_pos={}",
+                block.to_hex(),
+                window.id,
+                window.position
+            );
             return;
         }
         let (output, consecutive) = match result {
@@ -504,7 +597,12 @@ impl Capture {
         let compare_us = compare_start.elapsed().as_micros();
         if stale() {
             engine.cached = None;
-            info!("OBSERVER_SHADOW block={} result=reset", block.to_hex());
+            info!(
+                "OBSERVER_SHADOW block={} result=reset window_id={} window_pos={}",
+                block.to_hex(),
+                window.id,
+                window.position
+            );
             return;
         }
         let status = if comparison.is_err() {
@@ -512,10 +610,12 @@ impl Capture {
             engine.cached = None;
             "mismatch"
         } else if held > runner.hold_budget {
-            engine.record_timeout(runner, block);
+            engine.record_timeout(runner, block, window);
             "timeout"
         } else {
-            engine.timeouts = 0;
+            if window.position == runner.window {
+                engine.timeouts = 0;
+            }
             #[cfg(test)]
             {
                 runner.matches.fetch_add(1, Ordering::Relaxed);
@@ -529,13 +629,13 @@ impl Capture {
             "OBSERVER_SHADOW block={} parent={} epoch={} generation={} result={} metadata={} inputs={} users={} \
              keep={} discard={} retry={} capture_us={} queue_us={} vm_us={} replay_us={} compare_us={} \
              snapshot_hold_us={} overlap_us={} consecutive={} cache_ready_us={} framework_prefetch_us={} \
-             block_execution_us={} streak={} stopped={}",
+             block_execution_us={} streak={} stopped={} window_id={} window_pos={}",
             block.to_hex(), parent.to_hex(), epoch, generation, status, metadata, count, users,
             formal.to_commit.len(), formal.to_discard.len(), formal.to_retry.len(), capture_us,
             start.duration_since(queued).as_micros(), output.vm_time.as_micros(), replay_us,
             compare_us, held.as_micros(), overlap.as_micros(), consecutive,
             output.phases.cache_ready.as_micros(), output.phases.framework_prefetch.as_micros(),
-            output.phases.block_execution.as_micros(), engine.timeouts, runner.stopped.load(Ordering::Acquire)
+            output.phases.block_execution.as_micros(), engine.timeouts, runner.stopped.load(Ordering::Acquire), window.id, window.position
         );
         if let Err(error) = comparison {
             warn!(
@@ -590,14 +690,37 @@ mod tests {
             shadow_replay_window: 3,
             ..Default::default()
         });
-        assert!(!replay.sampled(gen_block_id(1)));
-        assert!(replay.sampled(gen_block_id(0)));
-        assert!(replay.sampled(gen_block_id(1)));
-        assert!(replay.sampled(gen_block_id(2)));
-        assert!(!replay.sampled(gen_block_id(3)));
-        assert!(replay.sampled(gen_block_id(0)));
+        assert!(replay.sampled(gen_block_id(1)).is_none());
+        assert!(replay.sampled(gen_block_id(0)).is_some());
+        assert!(replay.sampled(gen_block_id(1)).is_some());
+        assert!(replay.sampled(gen_block_id(2)).is_some());
+        assert!(replay.sampled(gen_block_id(3)).is_none());
+        assert!(replay.sampled(gen_block_id(0)).is_some());
         replay.invalidate();
-        assert!(!replay.sampled(gen_block_id(1)));
+        assert!(replay.sampled(gen_block_id(1)).is_none());
+    }
+
+    #[test]
+    fn late_timeout_preserves_the_next_window_and_reset_clears_streak() {
+        let runner = Replay::new(&ExecutionConfig {
+            shadow_replay_sample_rate: 1,
+            shadow_replay_window: 2,
+            ..Default::default()
+        });
+        let id = gen_block_id(1);
+        let a = runner.sampled(id).unwrap();
+        let b = runner.sampled(id).unwrap();
+        let c = runner.sampled(id).unwrap();
+        let mut engine = Engine::default();
+        assert!(engine.begin_window(0, a.id));
+        assert!(!engine.record_timeout(&runner, id, a));
+        assert!(!engine.begin_window(0, b.id));
+        let d = runner.sampled(id).unwrap();
+        assert_eq!((c.id, 2), (d.id, d.position));
+        assert!(engine.begin_window(0, c.id));
+        assert_eq!(engine.timeouts, 1);
+        assert!(engine.begin_window(1, c.id));
+        assert_eq!(engine.timeouts, 0);
     }
 
     #[test]
@@ -900,17 +1023,33 @@ mod tests {
             job.captured -= runner.hold_budget;
             job.submit(expected.clone());
         };
-        expire(make_job());
-        make_job().submit(expected.clone());
-        expire(make_job());
-        expire(make_job());
+        // Pre-capture both siblings so the second would have timed out too.
+        let third = make_job();
+        let fourth = make_job();
+        expire(third);
+        expire(fourth);
         wait_for_worker(&runner);
-        assert_eq!(runner.matches.load(Ordering::Acquire), 3);
         assert!(!runner.stopped.load(Ordering::Acquire));
+        // A healthy window clears the previous timeout.
+        for _ in 0..4 {
+            make_job().submit(expected.clone());
+        }
+        wait_for_worker(&runner);
+        assert_eq!(runner.matches.load(Ordering::Acquire), 6);
+        for _ in 0..2 {
+            let siblings = [make_job(), make_job(), make_job(), make_job()];
+            for sibling in siblings {
+                expire(sibling);
+            }
+            wait_for_worker(&runner);
+            assert!(!runner.stopped.load(Ordering::Acquire));
+        }
+        // Matching the first block alone does not rescue a failed window.
+        make_job().submit(expected.clone());
         expire(make_job());
         wait_for_worker(&runner);
         assert!(runner.stopped.load(Ordering::Acquire));
-        assert!(!runner.sampled(next));
+        assert!(runner.sampled(next).is_none());
         assert_eq!(db.reader.get_latest_ledger_info_version().unwrap(), 0);
     }
 }

@@ -81,7 +81,7 @@ pub struct ExecutionConfig {
     pub shadow_replay_window: u16,
     /// Soft snapshot budget, including formal execution and time in the queue.
     pub shadow_replay_hold_budget_ms: u32,
-    /// Stop sampling after this many consecutive expired snapshots.
+    /// Stop sampling after this many consecutive timed-out sample windows.
     pub shadow_replay_timeout_limit: u16,
     /// Enables pre-write optimization for parallel execution.
     pub enable_pre_write: bool,
