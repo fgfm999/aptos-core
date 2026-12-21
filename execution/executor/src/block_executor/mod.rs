@@ -46,7 +46,13 @@ use aptos_types::{
 use aptos_vm::VMBlockExecutor;
 use block_tree::BlockTree;
 use fail::fail_point;
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
 
 pub mod block_tree;
 mod shadow;
@@ -57,6 +63,7 @@ pub struct BlockExecutor<V> {
     execution_lock: Mutex<()>,
     probe: Option<aptos_execution_probe::Publisher>,
     replay: Option<Arc<shadow::Replay>>,
+    shadow_generation: AtomicU64,
 }
 
 impl<V> BlockExecutor<V>
@@ -70,6 +77,7 @@ where
             execution_lock: Mutex::new(()),
             probe: None,
             replay: None,
+            shadow_generation: AtomicU64::new(0),
         }
     }
 
@@ -79,10 +87,55 @@ where
     }
 
     pub fn with_shadow_replay(mut self, config: &aptos_config::config::ExecutionConfig) -> Self {
-        if config.shadow_replay_enabled && config.shadow_replay_sample_rate != 0 {
+        if config.shadow_replay_enabled
+            && config.shadow_replay_sample_rate != 0
+            && config.shadow_replay_mode == aptos_config::config::ShadowReplayMode::Replay
+        {
             self.replay = Some(shadow::Replay::new(config));
         }
         self
+    }
+
+    pub fn shadow_generation(&self) -> u64 {
+        self.shadow_generation.load(Ordering::Acquire)
+    }
+
+    /// D2a only. Never initialize, promote, or advance the live tree from a prediction.
+    pub fn shadow_parent_view(
+        &self,
+        parent: HashValue,
+        generation: u64,
+    ) -> Option<CachedStateView> {
+        let current = {
+            let inner = self.inner.inner().try_read().ok()?;
+            let block = inner.as_ref()?.block_tree.get_block(parent).ok()?;
+            if block.output.has_reconfiguration() || self.shadow_generation() != generation {
+                return None;
+            }
+            block.output.result_state().latest().clone()
+        };
+        let (hot, base) = self.db.reader.get_persisted_state().ok()?;
+        if self.shadow_generation() != generation
+            || !current.is_descendant_of(&base)
+            || !base.can_be_delta_base_of(&current)
+        {
+            return None;
+        }
+        Some(CachedStateView::new_impl(
+            StateViewId::BlockExecution { block_id: parent },
+            self.db.reader.clone(),
+            hot,
+            base,
+            current,
+        ))
+    }
+
+    /// Look up the actual input version after a successful formal execution.
+    pub fn shadow_formal_version(&self, id: HashValue, generation: u64) -> Option<u64> {
+        let inner = self.inner.inner().try_read().ok()?;
+        let block = inner.as_ref()?.block_tree.get_block(id).ok()?;
+        (self.shadow_generation() == generation && !block.output.has_reconfiguration())
+            .then_some(block.output.execution_output.first_version)
     }
 
     fn maybe_initialize(&self) -> Result<()> {
@@ -112,6 +165,7 @@ where
         let _guard = CONCURRENCY_GAUGE.concurrency_with(&["block", "reset"]);
 
         let mut inner = self.inner.write();
+        self.shadow_generation.fetch_add(1, Ordering::AcqRel);
         if let Some(replay) = &self.replay {
             replay.invalidate();
         }
@@ -205,6 +259,7 @@ where
         let boundary_ledger = epoch_boundary.then(|| ledger_info_with_sigs.ledger_info().clone());
         inner.commit_ledger(ledger_info_with_sigs)?;
         if epoch_boundary && previous_root != Some(inner.committed_block_id()) {
+            self.shadow_generation.fetch_add(1, Ordering::AcqRel);
             if let Some(replay) = &self.replay {
                 replay.invalidate();
             }
@@ -222,6 +277,7 @@ where
         let _guard = CONCURRENCY_GAUGE.concurrency_with(&["block", "finish"]);
 
         let mut inner = self.inner.write();
+        self.shadow_generation.fetch_add(1, Ordering::AcqRel);
         if let Some(replay) = &self.replay {
             replay.invalidate();
         }

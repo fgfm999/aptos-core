@@ -5,5 +5,6 @@ pub mod error;
 pub mod logging;
 pub mod metrics;
 
+pub(crate) mod payload_shadow;
 pub(crate) mod prediction;
 pub(crate) mod timeline;

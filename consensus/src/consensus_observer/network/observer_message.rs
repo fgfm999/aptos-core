@@ -798,19 +798,26 @@ impl BlockTransactionPayload {
 
     /// Returns the transactions in the payload
     pub fn transactions(&self) -> Vec<SignedTransaction> {
+        self.transaction_slice().to_vec()
+    }
+
+    /// Check prediction limits without allocating another payload.
+    pub(crate) fn transaction_slice(&self) -> &[SignedTransaction] {
         match self {
-            BlockTransactionPayload::DeprecatedInQuorumStore(payload) => {
-                payload.transactions.clone()
+            Self::DeprecatedInQuorumStore(p) => &p.transactions,
+            Self::DeprecatedInQuorumStoreWithLimit(p) | Self::QuorumStoreInlineHybrid(p, _) => {
+                &p.payload_with_proof.transactions
             },
-            BlockTransactionPayload::DeprecatedInQuorumStoreWithLimit(payload) => {
-                payload.payload_with_proof.transactions.clone()
+            Self::QuorumStoreInlineHybridV2(
+                TransactionsWithProof::TransactionsWithProofAndLimits(p),
+                _,
+            )
+            | Self::OptQuorumStore(TransactionsWithProof::TransactionsWithProofAndLimits(p), _) => {
+                &p.payload_with_proof.transactions
             },
-            BlockTransactionPayload::QuorumStoreInlineHybrid(payload, _) => {
-                payload.payload_with_proof.transactions.clone()
+            Self::OptQuorumStoreV2(TransactionsWithProof::TransactionsWithProofAndLimits(p), _) => {
+                &p.payload_with_proof.transactions
             },
-            BlockTransactionPayload::QuorumStoreInlineHybridV2(payload, _)
-            | BlockTransactionPayload::OptQuorumStore(payload, _) => payload.transactions(),
-            BlockTransactionPayload::OptQuorumStoreV2(payload, _) => payload.transactions(),
         }
     }
 

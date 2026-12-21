@@ -5,7 +5,8 @@ use crate::{
     block_preparer::BlockPreparer,
     block_storage::tracing::{observe_block, BlockStage},
     consensus_observer::{
-        common::prediction, network::observer_message::ConsensusObserverMessage,
+        common::{payload_shadow, prediction},
+        network::observer_message::ConsensusObserverMessage,
         publisher::consensus_publisher::ConsensusPublisher,
     },
     counters::{self, update_counters_for_block, update_counters_for_compute_result},
@@ -67,6 +68,36 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{select, sync::oneshot, task::AbortHandle};
+
+pub(crate) fn build_auxiliary_info(
+    txns: &[SignatureVerifiedTransaction],
+    persisted_auxiliary_info_version: u8,
+    proposer_index: Option<usize>,
+) -> Vec<AuxiliaryInfo> {
+    txns.iter()
+        .enumerate()
+        .map(|(txn_index, txn)| {
+            let persisted_auxiliary_info = match persisted_auxiliary_info_version {
+                0 => PersistedAuxiliaryInfo::None,
+                1 => PersistedAuxiliaryInfo::V1 {
+                    transaction_index: txn_index as u32,
+                },
+                _ => unimplemented!("Unsupported persisted auxiliary info version"),
+            };
+
+            let ephemeral_auxiliary_info = txn
+                .borrow_into_inner()
+                .try_as_signed_user_txn()
+                .and_then(|_| {
+                    proposer_index.map(|index| EphemeralAuxiliaryInfo {
+                        proposer_index: index as u64,
+                    })
+                });
+
+            AuxiliaryInfo::new(persisted_auxiliary_info, ephemeral_auxiliary_info)
+        })
+        .collect()
+}
 
 static SIG_VERIFY_POOL: Lazy<Arc<rayon::ThreadPool>> = Lazy::new(|| {
     Arc::new(
@@ -1077,30 +1108,10 @@ impl PipelineBuilder {
             .author()
             .and_then(|proposer| validator.iter().position(|&v| v == proposer));
 
-        let auxiliary_info: Vec<_> = txns
-            .iter()
-            .enumerate()
-            .map(|(txn_index, txn)| {
-                let persisted_auxiliary_info = match persisted_auxiliary_info_version {
-                    0 => PersistedAuxiliaryInfo::None,
-                    1 => PersistedAuxiliaryInfo::V1 {
-                        transaction_index: txn_index as u32,
-                    },
-                    _ => unimplemented!("Unsupported persisted auxiliary info version"),
-                };
-
-                let ephemeral_auxiliary_info = txn
-                    .borrow_into_inner()
-                    .try_as_signed_user_txn()
-                    .and_then(|_| {
-                        proposer_index.map(|index| EphemeralAuxiliaryInfo {
-                            proposer_index: index as u64,
-                        })
-                    });
-
-                AuxiliaryInfo::new(persisted_auxiliary_info, ephemeral_auxiliary_info)
-            })
-            .collect();
+        let auxiliary_info =
+            build_auxiliary_info(&txns, persisted_auxiliary_info_version, proposer_index);
+        let diagnostic =
+            payload_shadow::formal_input(&block, &txns, &auxiliary_info, onchain_execution_config);
 
         let start = Instant::now();
         tokio::task::spawn_blocking(move || {
@@ -1121,8 +1132,22 @@ impl PipelineBuilder {
                 .map_err(anyhow::Error::from);
             if result.is_ok() {
                 let done = Instant::now();
+                if let Some(diagnostic) = diagnostic {
+                    diagnostic.completed(
+                        &block,
+                        execution_start,
+                        done,
+                        &user_txns,
+                        block_gas_limit,
+                    );
+                }
                 prediction::executed(
-                    &block, execution_start, done, &user_txns, block_gas_limit, has_randomness,
+                    &block,
+                    execution_start,
+                    done,
+                    &user_txns,
+                    block_gas_limit,
+                    has_randomness,
                 );
                 crate::consensus_observer::common::timeline::record(
                     "execute_done",

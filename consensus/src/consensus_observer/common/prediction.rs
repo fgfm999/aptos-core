@@ -2,6 +2,7 @@
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
 //! Observer-only measurement. No prediction is consumed by the execution pipeline.
+use super::payload_shadow;
 use crate::{
     consensus_observer::network::observer_message::BlockPayload,
     transaction_deduper::TransactionDeduper, transaction_shuffler::TransactionShuffler,
@@ -25,14 +26,14 @@ static STATE: Lazy<Mutex<Tracker>> = Lazy::new(|| Mutex::new(Tracker::default())
 static WORKER: Lazy<Semaphore> = Lazy::new(|| Semaphore::new(1));
 
 #[derive(Clone)]
-struct Rules {
+pub(super) struct Rules {
     epoch: u64,
     dedup: Arc<dyn TransactionDeduper>,
     shuffle: Arc<dyn TransactionShuffler>,
     filter: bool,
 }
 
-struct Prediction {
+pub(super) struct Prediction {
     hashes: Vec<HashValue>,
     ready: Instant,
 }
@@ -108,6 +109,7 @@ pub(crate) fn epoch(
 }
 
 pub(crate) fn reset() {
+    payload_shadow::reset();
     let mut state = STATE.lock();
     state.blocks.clear();
     state.ids.clear();
@@ -118,8 +120,38 @@ fn sampled(id: HashValue) -> bool {
 }
 
 pub(crate) fn order(id: HashValue, at: Instant) {
+    payload_shadow::order(id, at);
     if sampled(id) {
         STATE.lock().entry(id).order.get_or_insert(at);
+    }
+}
+
+impl Rules {
+    pub(super) fn supports(&self, epoch: u64) -> bool {
+        self.epoch == epoch && !self.filter
+    }
+
+    pub(super) fn prepare(
+        &self,
+        txns: Vec<SignedTransaction>,
+        limit: Option<u64>,
+        record: Option<&OnceCell<Prediction>>,
+    ) -> Vec<SignedTransaction> {
+        let mut ordered = self.shuffle.shuffle(self.dedup.dedup(txns));
+        if let Some(n) = limit {
+            ordered.truncate(n as usize);
+        }
+        if let Some(record) = record {
+            let hashes = ordered
+                .iter()
+                .map(SignedTransaction::committed_hash)
+                .collect();
+            let _ = record.set(Prediction {
+                hashes,
+                ready: Instant::now(),
+            });
+        }
+        ordered
     }
 }
 
@@ -127,6 +159,8 @@ pub(crate) fn verified(payload: &BlockPayload, received: Instant, verified: Inst
     let id = payload.block().id();
     let epoch = payload.epoch();
     let round = payload.round();
+    let p0 = sampled(id) && aptos_logger::enabled!(aptos_logger::Level::Info);
+    let d2 = payload_shadow::enabled();
     let (parent, rules) = {
         let mut state = STATE.lock();
         let entry = state.entry(id);
@@ -134,14 +168,27 @@ pub(crate) fn verified(payload: &BlockPayload, received: Instant, verified: Inst
             return;
         }
         entry.verified = Some((epoch, round, verified));
-        if !sampled(id) || !aptos_logger::enabled!(aptos_logger::Level::Info) {
+        if !p0 && !d2 {
             return;
         }
         (state.guess(epoch, round, received), state.rules.clone())
     };
+    let result = Arc::new(OnceCell::new());
+    let shared = d2
+        && payload_shadow::verified(
+            payload,
+            received,
+            verified,
+            parent,
+            rules.clone(),
+            p0.then(|| result.clone()),
+        );
+    if !p0 {
+        return;
+    }
     let input = payload.transaction_payload();
     // Replay only the user transaction list. Never read the ordered block here.
-    let txns = input.transactions();
+    let txns = input.transaction_slice();
     let limit = input.transaction_limit();
     let encrypted = txns.iter().any(SignedTransaction::is_encrypted_txn);
     let mut sample = Sample {
@@ -153,40 +200,31 @@ pub(crate) fn verified(payload: &BlockPayload, received: Instant, verified: Inst
         encrypted,
         limit,
         gas: input.gas_limit(),
-        result: Arc::default(),
+        result,
         skipped: None,
     };
     match rules.filter(|r| r.epoch == epoch) {
         None => sample.skipped = Some("no_epoch_rules"),
         Some(_) if encrypted => sample.skipped = Some("encrypted"),
         Some(r) if r.filter => sample.skipped = Some("block_filter"),
+        Some(_) if shared => {},
         Some(r) => {
             if let Ok(permit) = WORKER.try_acquire() {
+                let txns = txns.to_vec();
                 let result = sample.result.clone();
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    let mut ordered = r.shuffle.shuffle(r.dedup.dedup(txns));
-                    if let Some(n) = limit {
-                        ordered.truncate(n as usize);
-                    }
-                    let hashes = ordered
-                        .iter()
-                        .map(SignedTransaction::committed_hash)
-                        .collect();
-                    let _ = result.set(Prediction {
-                        hashes,
-                        ready: Instant::now(),
-                    });
+                    r.prepare(txns, limit, Some(&result));
                 });
             } else {
                 sample.skipped = Some("worker_busy");
             }
-        }
+        },
     }
     STATE.lock().entry(id).sample = Some(sample);
 }
 
-fn delta(end: Instant, start: Instant) -> i64 {
+pub(super) fn delta(end: Instant, start: Instant) -> i64 {
     if end >= start {
         end.duration_since(start).as_micros() as i64
     } else {
@@ -199,6 +237,7 @@ fn lead(start: Instant, ready: Instant, parent: Option<Instant>) -> Option<i64> 
 }
 
 pub(crate) fn prepared(id: HashValue, limit: Option<u64>) {
+    payload_shadow::prepared(id, limit);
     if sampled(id) {
         if let Some(sample) = STATE
             .lock()
@@ -280,6 +319,40 @@ pub(crate) fn executed(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn signed_payload_preserves_truncated_order_and_verification() {
+        use aptos_types::{
+            account_address::AccountAddress,
+            test_helpers::transaction_test_helpers::get_test_signed_txn, transaction::Transaction,
+        };
+
+        let (private, public) = aptos_keygen::KeyGen::from_os_rng().generate_ed25519_keypair();
+        let txns: Vec<_> = (0..3)
+            .map(|seq| {
+                get_test_signed_txn(AccountAddress::ONE, seq, &private, public.clone(), None)
+            })
+            .collect();
+        let expected = vec![txns[0].committed_hash(), txns[1].committed_hash()];
+        let rules = Rules {
+            epoch: 1,
+            dedup: Arc::new(crate::transaction_deduper::NoOpDeduper {}),
+            shuffle: Arc::new(crate::transaction_shuffler::NoOpShuffler {}),
+            filter: false,
+        };
+        let record = OnceCell::new();
+        let ordered = rules.prepare(txns, Some(2), Some(&record));
+        assert_eq!(record.get().unwrap().hashes, expected);
+        let verified = ordered
+            .into_iter()
+            .map(|txn| {
+                let user = SignatureVerifiedTransaction::from(Transaction::UserTransaction(txn));
+                assert!(user.is_valid());
+                user.hash()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(verified, expected);
+    }
 
     fn id(i: u64) -> HashValue {
         let mut bytes = [0; 32];

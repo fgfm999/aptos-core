@@ -264,12 +264,22 @@ impl StateComputer for ExecutionProxy {
             transaction_shuffler.clone(),
             self.txn_filter_config.is_enabled(),
         );
+        let validators: Arc<[AccountAddress]> = epoch_state
+            .verifier
+            .get_ordered_account_addresses_iter()
+            .collect::<Vec<_>>()
+            .into();
+        crate::consensus_observer::common::payload_shadow::epoch(
+            epoch_state.epoch,
+            validators.clone(),
+            block_executor_onchain_config,
+            persisted_auxiliary_info_version,
+            randomness_enabled
+                && decryption_enabled
+                && consensus_onchain_config.rand_check_enabled(),
+        );
         *self.state.write() = Some(MutableState {
-            validators: epoch_state
-                .verifier
-                .get_ordered_account_addresses_iter()
-                .collect::<Vec<_>>()
-                .into(),
+            validators,
             payload_manager,
             transaction_shuffler,
             block_executor_onchain_config,
@@ -288,6 +298,7 @@ impl StateComputer for ExecutionProxy {
     // Clears the epoch-specific state. Only a sync_to call is expected before calling new_epoch
     // on the next epoch.
     fn end_epoch(&self) {
+        crate::consensus_observer::common::payload_shadow::reset();
         self.state.write().take();
     }
 }

@@ -33,6 +33,15 @@ const MAINNET_GENESIS_WAYPOINT: &str =
 const TESTNET_GENESIS_WAYPOINT: &str =
     "0:4b56f15c1dcef7f9f3eb4b4798c0cba0f1caacc0d35f1c80ad9b7a21f1f8b454";
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShadowReplayMode {
+    #[default]
+    Replay,
+    /// PFN Observer input diagnostics only. Never executes a prediction.
+    PayloadPrepare,
+}
+
 #[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExecutionConfig {
@@ -73,6 +82,7 @@ pub struct ExecutionConfig {
     /// Explicit opt-in. A pre-existing subprocess sampling rate alone must not
     /// enable a new execution path in the node process.
     pub shadow_replay_enabled: bool,
+    pub shadow_replay_mode: ShadowReplayMode,
     /// PFN observer only. Start a replay window with probability 1/N. Zero disables replay.
     pub shadow_replay_sample_rate: u32,
     /// Maximum BlockSTM workers for a shadow block.
@@ -121,6 +131,7 @@ impl Default for ExecutionConfig {
             layout_caches_enabled: true,
             async_runtime_checks: false,
             shadow_replay_enabled: false,
+            shadow_replay_mode: ShadowReplayMode::Replay,
             shadow_replay_sample_rate: 0,
             shadow_replay_concurrency: 2,
             shadow_replay_window: 1,
@@ -433,6 +444,16 @@ mod test {
         let mut config = NodeConfig::default();
         config.execution = serde_yaml::from_str("shadow_replay_sample_rate: 128").unwrap();
         assert!(!config.execution.shadow_replay_enabled);
+        assert_eq!(
+            config.execution.shadow_replay_mode,
+            ShadowReplayMode::Replay
+        );
+        let d2a: ExecutionConfig =
+            serde_yaml::from_str("shadow_replay_mode: payload_prepare").unwrap();
+        assert_eq!(d2a.shadow_replay_mode, ShadowReplayMode::PayloadPrepare);
+        assert!(
+            serde_yaml::from_str::<ExecutionConfig>("shadow_replay_mode: payload_execute").is_err()
+        );
         assert_eq!(config.execution.shadow_replay_window, 1);
         assert_eq!(config.execution.shadow_replay_concurrency, 2);
         config.execution.shadow_replay_enabled = true;

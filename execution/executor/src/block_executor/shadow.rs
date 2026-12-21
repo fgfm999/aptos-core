@@ -806,6 +806,10 @@ mod tests {
         let executor = executor.with_shadow_replay(&settings);
         assert!(executor.replay.is_none());
         settings.shadow_replay_enabled = true;
+        settings.shadow_replay_mode = aptos_config::config::ShadowReplayMode::PayloadPrepare;
+        let executor = executor.with_shadow_replay(&settings);
+        assert!(executor.replay.is_none());
+        settings.shadow_replay_mode = aptos_config::config::ShadowReplayMode::Replay;
         settings.shadow_replay_window = 4;
         settings.shadow_replay_hold_budget_ms = 30_000;
         let executor = executor.with_shadow_replay(&settings);
@@ -875,6 +879,17 @@ mod tests {
             .execution_output
             .clone();
 
+        let generation = executor.shadow_generation();
+        let parent_view = executor.shadow_parent_view(parent, generation).unwrap();
+        assert_eq!(
+            Some(parent_view.next_version()),
+            executor.shadow_formal_version(id, generation)
+        );
+        assert!(executor.shadow_parent_view(id, generation + 1).is_none());
+        assert!(executor
+            .shadow_parent_view(gen_block_id(99), generation)
+            .is_none());
+        drop(parent_view);
         assert_eq!(formal.to_discard.len(), 1);
         assert!(formal.to_commit.transaction_outputs[1]
             .status()

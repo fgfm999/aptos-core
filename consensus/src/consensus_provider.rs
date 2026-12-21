@@ -186,11 +186,20 @@ pub fn start_consensus_observer(
         };
         let mut executor = BlockExecutor::<AptosVMBlockExecutor>::new(aptos_db.clone())
             .with_execution_probe(probe);
-        if aptos_config::config::NodeType::extract_from_config(node_config).is_public_fullnode() {
+        let public =
+            aptos_config::config::NodeType::extract_from_config(node_config).is_public_fullnode();
+        if public {
             executor = executor.with_shadow_replay(&node_config.execution);
         }
+        let executor = Arc::new(executor);
+        if public {
+            crate::consensus_observer::common::payload_shadow::install(
+                &node_config.execution,
+                &executor,
+            );
+        }
         let execution_proxy = ExecutionProxy::new(
-            Arc::new(executor),
+            executor,
             txn_notifier,
             state_sync_notifier,
             node_config.transaction_filters.execution_filter.clone(),
