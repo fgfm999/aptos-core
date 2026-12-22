@@ -3476,6 +3476,24 @@ pub struct AptosVMBlockExecutor {
 pub struct ShadowBlockExecutor(AptosVMBlockExecutor);
 
 impl ShadowBlockExecutor {
+    pub fn execute_prediction(
+        &mut self,
+        provider: &DefaultTxnProvider<SignatureVerifiedTransaction, AuxiliaryInfo>,
+        view: &(impl StateView + Sync),
+        config: BlockExecutorConfigFromOnchain,
+        metadata: TransactionSliceMetadata,
+        grant: Option<aptos_block_executor::shadow_gap::Permit>,
+    ) -> BlockExecutionResult<SignatureVerifiedTransaction, TransactionOutput> {
+        self.0.module_cache_manager.set_shadow_gap(grant);
+        let result = self.execute_block(provider, view, config, metadata);
+        self.0.module_cache_manager.set_shadow_gap(None);
+        result
+    }
+
+    pub fn cache_clean(&mut self, metadata: TransactionSliceMetadata) -> bool {
+        self.0.module_cache_manager.shadow_cache_clean(metadata)
+    }
+
     pub fn new(concurrency: usize) -> Self {
         let mut config = AptosVMBlockExecutor::default_local_config();
         config.concurrency_level = concurrency.clamp(1, num_cpus::get());

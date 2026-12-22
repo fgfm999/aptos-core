@@ -120,13 +120,9 @@ impl Engine {
         concurrency: usize,
     ) -> Result<(Output, bool)> {
         let (output, consecutive, _) = self
-            .execute_if(
-                input,
-                view,
-                generation,
-                concurrency,
-                || Some(Instant::now()),
-            )?
+            .execute_if(input, view, generation, concurrency, None, || {
+                Some(Instant::now())
+            })?
             .ok_or_else(|| anyhow::anyhow!("replay unexpectedly cancelled"))?;
         Ok((output, consecutive))
     }
@@ -137,31 +133,40 @@ impl Engine {
         view: &(impl StateView + Sync),
         generation: u64,
         concurrency: usize,
+        gap: Option<aptos_block_executor::shadow_gap::Permit>,
         admit: impl FnOnce() -> Option<Instant>,
     ) -> Result<Option<(Output, bool, Instant)>> {
-        let cached = self
+        // Check the deadline before consuming the last validated executor.
+        let fresh = (!self
             .cached
-            .take()
-            .filter(|(g, e, _, _)| (*g, *e) == (generation, input.epoch));
-        // Pass the real parent to check_ready even after a sampling gap. It
-        // flushes modules and layouts when the previous child does not match.
-        let (executor, consecutive) = match cached {
-            Some((_, _, id, executor)) => (executor, id == input.parent),
-            None => (ShadowBlockExecutor::new(concurrency), false),
-        };
-        // Discard any partial measurements from an earlier failed call.
+            .as_ref()
+            .is_some_and(|(g, e, _, _)| (*g, *e) == (generation, input.epoch)))
+        .then(|| ShadowBlockExecutor::new(concurrency));
         shadow_timing::take();
         let Some(start) = admit() else {
             return Ok(None);
         };
-        let (mut outputs, epilogue) = executor
-            .execute_block(
+        let cached = self.cached.take();
+        // Pass the real parent to check_ready even after a sampling gap. It
+        // flushes modules and layouts when the previous child does not match.
+        let (mut executor, consecutive) = match (fresh, cached) {
+            (Some(vm), _) => (vm, false),
+            (None, Some((_, _, id, vm))) => (vm, id == input.parent),
+            _ => anyhow::bail!("missing Shadow executor"),
+        };
+        let metadata = TransactionSliceMetadata::block(input.parent, input.block);
+        let (mut outputs, epilogue) = if let Some(grant) = gap {
+            executor.execute_prediction(
                 &input.provider,
                 view,
                 input.config,
-                TransactionSliceMetadata::block(input.parent, input.block),
+                metadata,
+                Some(grant),
             )?
-            .into_inner();
+        } else {
+            executor.execute_block(&input.provider, view, input.config, metadata)?
+        }
+        .into_inner();
         let vm_time = start.elapsed();
         if input.config.hotness_in_epilogue() {
             for output in &mut outputs {
@@ -928,11 +933,44 @@ mod tests {
             .run(candidate_input(), parent_view, 1, || None)
             .unwrap()
             .is_none());
-        let mut candidate = predictor
-            .run(
+        use aptos_block_executor::shadow_gap::{Scope, Step};
+        use aptos_config::config::ShadowGapCacheMode;
+        let scope = Scope {
+            epoch: 1,
+            tree: generation,
+            generation,
+            window: 1,
+        };
+        let policy = prediction::GapPolicy {
+            mode: ShadowGapCacheMode::Reuse,
+            scope,
+            max: 2,
+        };
+        let mut observed = prediction::PredictionVm::default();
+        let observe = prediction::GapPolicy {
+            mode: ShadowGapCacheMode::Observe,
+            ..policy
+        };
+        let baseline = observed
+            .run_with_gap(
                 candidate_input(),
                 executor.shadow_parent_view(parent, generation).unwrap(),
                 1,
+                Some(observe),
+                |_| Err("no_anchor"),
+                || Some(Instant::now()),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(baseline.compare(&formal, None).unwrap().full);
+        baseline.allow_cache_reuse();
+        let mut candidate = predictor
+            .run_with_gap(
+                candidate_input(),
+                executor.shadow_parent_view(parent, generation).unwrap(),
+                1,
+                Some(policy),
+                |_| Err("no_anchor"),
                 || Some(Instant::now()),
             )
             .unwrap()
@@ -945,7 +983,7 @@ mod tests {
         assert_eq!(comparison.bot_match, None);
         assert_eq!(candidate.depth, 1);
         candidate.allow_cache_reuse();
-        candidate.check_differences(&formal);
+
         assert_eq!(formal.to_discard.len(), 1);
         assert!(formal.to_commit.transaction_outputs[1]
             .status()
@@ -1047,6 +1085,99 @@ mod tests {
             .output
             .execution_output
             .clone();
+        // B1 was validated, B2 ran only on the formal path. Execute real B3
+        // against B2 twice and compare both candidates to the formal result.
+        let step1 = Step::scan(
+            scope,
+            id,
+            parent,
+            formal.first_version,
+            &formal.to_commit.transaction_outputs,
+        );
+        let step2 = Step::scan(
+            scope,
+            next,
+            id,
+            expected.first_version,
+            &expected.to_commit.transaction_outputs,
+        );
+        assert_eq!((step1.status(), step2.status()), ("clean", "clean"));
+        let lookup = |key| {
+            if key == id {
+                Ok(step1)
+            } else if key == next {
+                Ok(step2)
+            } else {
+                Err("missing_step")
+            }
+        };
+        let third_id = gen_block_id(3);
+        let mint2 = get_test_signed_transaction(
+            aptos_test_root_address(),
+            1,
+            key.clone(),
+            key.public_key(),
+            Some(aptos_stdlib::aptos_coin_mint(author, 100)),
+        );
+        let third_txns = aptos_types::test_helpers::transaction_test_helpers::block(vec![
+            Transaction::BlockMetadata(BlockMetadata::new(
+                third_id,
+                1,
+                3,
+                author,
+                vec![0],
+                vec![],
+                3_000_000,
+            )),
+            mint2,
+        ]);
+        let third_block: ExecutableBlock = (third_id, third_txns.clone()).into();
+        let third_input = || prediction::PredictionInput {
+            block: third_id,
+            parent: next,
+            epoch: 1,
+            generation,
+            version: expected.next_version(),
+            config,
+            txns: third_txns.clone(),
+            aux: third_block.auxiliary_info.clone(),
+        };
+        let view = || executor.shadow_parent_view(next, generation).unwrap();
+        // An Order arriving at the final gate cannot consume B1's cache.
+        assert!(predictor
+            .run_with_gap(third_input(), view(), 1, Some(policy), lookup, || None)
+            .unwrap()
+            .is_none());
+        let hot = predictor
+            .run_with_gap(third_input(), view(), 1, Some(policy), lookup, || {
+                Some(Instant::now())
+            })
+            .unwrap()
+            .unwrap();
+        let cold = observed
+            .run_with_gap(third_input(), view(), 1, Some(observe), lookup, || {
+                Some(Instant::now())
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(cold.gap.decision, "eligible");
+        assert!(!cold.gap.reused && !cold.framework_prefetch.is_zero());
+        assert_eq!(hot.gap.decision, "eligible");
+        assert!(hot.gap.reused && hot.framework_prefetch.is_zero());
+        assert_eq!((hot.gap.skipped, hot.depth, hot.gap.age), (1, 1, 2));
+        executor
+            .execute_and_update_state(third_block, next, config)
+            .unwrap();
+        wait_for_worker(background);
+        let actual = executor.shadow_output(third_id, generation).unwrap();
+        assert!(hot.compare(&actual, None).unwrap().full);
+        assert!(cold.compare(&actual, None).unwrap().full);
+        assert!(actual.to_commit.transaction_outputs[1]
+            .status()
+            .as_kept_status()
+            .unwrap()
+            .is_success());
+        candidate.check_differences(&formal);
         let (warm, continuous) = engine.execute(&follow.input, &follow.view, 0, 2).unwrap();
         assert!(continuous);
         assert!(warm.phases.framework_prefetch.is_zero());

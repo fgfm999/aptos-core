@@ -77,6 +77,7 @@ pub struct ModuleCacheManager<K, D, V, E> {
     /// responsibility of [ModuleCacheManager] to ensure it stays in sync with the environment and
     /// the state.
     module_cache: GlobalModuleCache<K, D, V, E>,
+    shadow_gap: Option<crate::shadow_gap::Permit>,
 }
 
 impl<K, D, V, E> ModuleCacheManager<K, D, V, E>
@@ -90,6 +91,7 @@ where
     pub fn new() -> Self {
         Self {
             transaction_slice_metadata: TransactionSliceMetadata::unknown(),
+            shadow_gap: None,
             environment: None,
             module_cache: GlobalModuleCache::empty(),
         }
@@ -108,8 +110,35 @@ where
         config: &BlockExecutorModuleCacheLocalConfig,
         transaction_slice_metadata: TransactionSliceMetadata,
     ) -> Result<(), VMStatus> {
-        // If we execute non-consecutive sequence of transactions, we need to flush everything.
-        if !transaction_slice_metadata.is_immediately_after(&self.transaction_slice_metadata) {
+        self.check_ready_inner(
+            storage_environment,
+            config,
+            transaction_slice_metadata,
+            None,
+        )
+    }
+
+    fn check_ready_inner(
+        &mut self,
+        storage_environment: AptosEnvironment,
+        config: &BlockExecutorModuleCacheLocalConfig,
+        transaction_slice_metadata: TransactionSliceMetadata,
+        grant: Option<crate::shadow_gap::Permit>,
+    ) -> Result<(), VMStatus> {
+        // The permit has already been bound to this locked manager and the actual view.
+        // Never relax TransactionSliceMetadata for regular execution or state sync.
+        let gap = grant.is_some()
+            && self.environment.as_ref() == Some(&storage_environment)
+            && !storage_environment.features().is_mono_move_enabled()
+            && self.module_cache.num_modules() > 0
+            && !self
+                .module_cache
+                .saw_module_write
+                .load(std::sync::atomic::Ordering::Acquire)
+            && self.module_cache.flush_layout_cache();
+        if !gap
+            && !transaction_slice_metadata.is_immediately_after(&self.transaction_slice_metadata)
+        {
             self.module_cache.flush_all_caches();
             self.environment = None;
         }
@@ -178,6 +207,10 @@ where
             self.module_cache.flush_all_caches();
         }
 
+        if gap && self.module_cache.num_modules() > 0 {
+            crate::shadow_timing::record_gap_reuse();
+        }
+
         // Layout cache size is bounded on every insertion (it is flushed if the new layout does
         // not fit), here we only set the bound and record metrics.
         self.module_cache
@@ -222,6 +255,24 @@ impl AptosModuleCacheManager {
         }
     }
 
+    /// Armed for one exclusive call on a private Shadow executor. A rejected
+    /// or unused grant is removed at the end of the call.
+    pub fn set_shadow_gap(&mut self, grant: Option<crate::shadow_gap::Permit>) {
+        self.legacy_module_cache_manager.get_mut().shadow_gap = grant;
+    }
+
+    pub fn shadow_cache_clean(&mut self, metadata: TransactionSliceMetadata) -> bool {
+        let m = self.legacy_module_cache_manager.get_mut();
+        m.transaction_slice_metadata == metadata
+            && !m
+                .module_cache
+                .saw_module_write
+                .load(std::sync::atomic::Ordering::Acquire)
+            && m.environment
+                .as_ref()
+                .is_some_and(|env| !env.features().is_mono_move_enabled())
+    }
+
     /// Returns the local execution config bound to this manager.
     pub fn local_config(&self) -> &BlockExecutorLocalConfig {
         &self.local_config
@@ -244,11 +295,25 @@ impl AptosModuleCacheManager {
 
         Ok(match self.legacy_module_cache_manager.try_lock() {
             Some(mut guard) => {
-                guard.check_ready(
-                    storage_environment,
-                    &self.local_config.module_cache_config,
-                    transaction_slice_metadata,
-                )?;
+                let grant = guard.shadow_gap.take().filter(|g| {
+                    aptos_vm_logging::is_shadow_execution()
+                        && g.matches(
+                            guard.transaction_slice_metadata,
+                            transaction_slice_metadata,
+                            state_view,
+                        )
+                });
+                let config = &self.local_config.module_cache_config;
+                if grant.is_some() {
+                    guard.check_ready_inner(
+                        storage_environment,
+                        config,
+                        transaction_slice_metadata,
+                        grant,
+                    )?;
+                } else {
+                    guard.check_ready(storage_environment, config, transaction_slice_metadata)?;
+                }
                 AptosModuleCacheManagerGuard::Guard {
                     guard,
                     global_context: self.global_context.clone(),

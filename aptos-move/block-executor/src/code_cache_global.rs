@@ -103,6 +103,7 @@ pub struct GlobalModuleCache<K, D, V, E> {
     /// a new layout exceeds it, the layout cache is flushed first.
     max_layout_cache_size_in_bytes: usize,
     /// True while a thread is flushing the layout cache, so that only one thread flushes at a time.
+    pub(crate) saw_module_write: AtomicBool,
     layout_cache_flush_in_progress: AtomicBool,
 }
 
@@ -120,6 +121,7 @@ where
             struct_layouts: DashMap::new(),
             layout_cache_size_estimate_in_bytes: AtomicUsize::new(0),
             max_layout_cache_size_in_bytes: DEFAULT_MAX_LAYOUT_CACHE_SIZE_IN_BYTES,
+            saw_module_write: AtomicBool::new(false),
             layout_cache_flush_in_progress: AtomicBool::new(false),
         }
     }
@@ -140,6 +142,8 @@ where
     /// the cache for the associated key will result in a cache miss. If an entry does not exist,
     /// it is a no-op.
     pub fn mark_overridden(&self, key: &K) {
+        // Include publications of previously uncached modules and speculative overrides.
+        self.saw_module_write.store(true, Ordering::Relaxed);
         if let Some(entry) = self.module_cache.get(key) {
             entry.mark_overridden();
         }
@@ -356,6 +360,7 @@ where
                 self.layout_cache_size_estimate_in_bytes(),
             ),
             max_layout_cache_size_in_bytes: self.max_layout_cache_size_in_bytes,
+            saw_module_write: AtomicBool::new(false),
             layout_cache_flush_in_progress: AtomicBool::new(false),
         }
     }

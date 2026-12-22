@@ -146,6 +146,7 @@ pub mod counters;
 pub mod errors;
 pub mod executor;
 mod executor_utilities;
+pub mod shadow_gap;
 pub mod shadow_timing;
 pub use executor_utilities::{check_resource_group_serialization, Materializer};
 pub mod explicit_sync_wrapper;

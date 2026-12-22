@@ -4,12 +4,33 @@
 //! Output-only Observer execution. Cache reuse needs a positive acknowledgement
 //! from comparison against the real parent, never just adjacent block IDs.
 use super::*;
+use aptos_block_executor::shadow_gap::{self, Permit, Scope, Step};
+use aptos_config::config::ShadowGapCacheMode;
+use std::sync::OnceLock;
+
 use aptos_execution_probe::{
     payload::convert_bcs_one,
     wire::{ExecutedTransactionData, TransactionId},
     DiagnosticFilter,
 };
 use aptos_types::state_store::state_key::inner::StateKeyInner;
+
+#[derive(Clone, Copy)]
+pub struct GapPolicy {
+    pub mode: ShadowGapCacheMode,
+    pub scope: Scope,
+    pub max: u8,
+}
+
+pub struct GapStats {
+    pub anchor: Option<HashValue>,
+    pub decision: &'static str,
+    pub skipped: u8,
+    pub reused: bool,
+    pub check_time: Duration,
+    pub serial: u64,
+    pub age: u64,
+}
 
 pub struct PredictionInput {
     pub block: HashValue,
@@ -25,7 +46,13 @@ pub struct PredictionInput {
 #[derive(Default)]
 pub struct PredictionVm {
     engine: Engine,
-    validated: Option<Arc<AtomicBool>>,
+    // Each candidate owns a distinct approval cell. A late comparison cannot
+    // validate any subsequent execution. Some(false) only permits legacy reuse.
+    validated: Option<Arc<OnceLock<bool>>>,
+    scope: Option<Scope>,
+    serial: u64,
+    age: u64,
+    deferred: bool,
     depth: u64,
 }
 
@@ -33,7 +60,9 @@ pub struct Candidate {
     input: Input,
     output: Output,
     encoded: Vec<ExecutedTransactionData>,
-    validated: Arc<AtomicBool>,
+    validated: Arc<OnceLock<bool>>,
+    clean: Option<bool>,
+    pub gap: GapStats,
     pub start: Instant,
     pub done: Instant,
     pub ready: Instant,
@@ -57,11 +86,17 @@ pub struct Comparison {
 }
 
 fn invalidates(output: &TransactionOutput) -> bool {
-    output.events().iter().any(|e| e.is_new_epoch_event())
-        || output
-            .write_set()
-            .write_op_iter()
-            .any(|(key, _)| matches!(key.inner(),StateKeyInner::AccessPath(p) if p.is_code()))
+    use aptos_types::access_path::Path;
+    output.has_new_epoch_event()
+        || output.write_set().write_op_iter().any(|(key, _)| {
+            let StateKeyInner::AccessPath(path) = key.inner() else {
+                return false;
+            };
+            matches!(
+                bcs::from_bytes::<Path>(&path.path),
+                Err(_) | Ok(Path::Code(_))
+            )
+        })
 }
 
 fn encode(
@@ -102,11 +137,24 @@ fn difference(a: &TransactionOutput, b: &TransactionOutput) -> Option<&'static s
 }
 
 impl PredictionVm {
+    #[cfg(test)]
     pub fn run(
         &mut self,
         job: PredictionInput,
         view: CachedStateView,
         concurrency: usize,
+        admit: impl FnOnce() -> Option<Instant>,
+    ) -> Result<Option<Candidate>, &'static str> {
+        self.run_with_gap(job, view, concurrency, None, |_| Err("disabled"), admit)
+    }
+
+    pub fn run_with_gap(
+        &mut self,
+        job: PredictionInput,
+        view: CachedStateView,
+        concurrency: usize,
+        policy: Option<GapPolicy>,
+        lookup: impl FnMut(HashValue) -> Result<Step, &'static str>,
         admit: impl FnOnce() -> Option<Instant>,
     ) -> Result<Option<Candidate>, &'static str> {
         if view.next_version() != job.version
@@ -123,27 +171,101 @@ impl PredictionVm {
             config: job.config,
             provider: DefaultTxnProvider::new(job.txns, job.aux),
         };
-        if !self
-            .validated
-            .as_ref()
-            .is_some_and(|v| v.load(Ordering::Acquire))
-            || !self.engine.cached.as_ref().is_some_and(|(g, e, id, _)| {
-                (*g, *e, *id) == (job.generation, input.epoch, input.parent)
-            })
-        {
-            self.engine.cached = None;
+        let check_start = Instant::now();
+        let anchor = self.engine.cached.as_ref().map(|c| c.2);
+        let reuse = policy.is_some_and(|p| p.mode == ShadowGapCacheMode::Reuse);
+        let approval = self.validated.as_ref().and_then(|a| a.get()).copied();
+        let same_scope = policy.is_some_and(|p| {
+            self.scope == Some(p.scope)
+                && p.scope.epoch == input.epoch
+                && p.scope.generation == job.generation
+        });
+        let adjacent = anchor == Some(input.parent);
+        let decision = match (policy, anchor) {
+            (None, _) => Err("off"),
+            (_, None) => Err("cold"),
+            _ if !same_scope => Err("scope_changed"),
+            _ if approval.is_none() => {
+                if self
+                    .validated
+                    .as_ref()
+                    .is_some_and(|a| Arc::strong_count(a) > 1)
+                {
+                    Err("pending_validation")
+                } else {
+                    Err("unvalidated")
+                }
+            },
+            _ if approval == Some(false) => Err("unsafe_anchor"),
+            _ if adjacent => Err("adjacent"),
+            (Some(p), Some(id)) => Permit::check(
+                p.scope,
+                id,
+                input.parent,
+                input.block,
+                input.version,
+                p.max,
+                lookup,
+            ),
+        };
+        let skipped = decision.as_ref().map_or(0, |g| g.count());
+        let reason = decision.as_ref().map_or_else(|e| *e, |_| "eligible");
+        let grant = decision.ok().filter(|_| reuse);
+        let check_time = check_start.elapsed();
+        if reuse && !self.deferred && matches!(reason, "pending_validation" | "pending_step") {
+            self.deferred = true;
+            return Err(reason);
         }
+        // Observe and off retain the old adjacent-only eligibility rule.
+        let keep = if reuse {
+            reason == "adjacent" || grant.is_some()
+        } else {
+            approval.is_some() && adjacent
+        };
+        let saved = if keep {
+            None
+        } else {
+            self.engine.cached.take()
+        };
         let Some((output, consecutive, start)) = self
             .engine
-            .execute_if(&input, &view, job.generation, concurrency, admit)
+            .execute_if(&input, &view, job.generation, concurrency, grant, admit)
             .map_err(|_| "vm_error")?
         else {
+            if !reuse {
+                self.engine.cached = None;
+            } else if !keep {
+                self.engine.cached = saved;
+            }
             return Ok(None);
         };
         drop(view);
+        self.deferred = false;
+        self.scope = policy.map(|p| p.scope);
+        self.serial += 1;
+        let reused = output.phases.gap_reused;
+        self.age = if reused || (consecutive && output.phases.framework_prefetch.is_zero()) {
+            self.age + 1
+        } else {
+            1
+        };
+        let clean = policy.map(|_| {
+            self.engine.cached.as_mut().is_some_and(|(_, _, _, vm)| {
+                vm.cache_clean(TransactionSliceMetadata::block(input.parent, input.block))
+            })
+        });
+        let gap = GapStats {
+            anchor,
+            decision: reason,
+            skipped,
+            reused,
+            check_time,
+            serial: self.serial,
+            age: self.age,
+        };
         let done = Instant::now();
         self.depth = if consecutive { self.depth + 1 } else { 1 };
-        let validated = Arc::new(AtomicBool::new(false));
+        let validated = Arc::new(OnceLock::new());
         self.validated = Some(validated.clone());
         if output.outputs.len()
             != input.provider.get_txns().len() + usize::from(output.epilogue.is_some())
@@ -182,6 +304,8 @@ impl PredictionVm {
             block_execution: output.phases.block_execution,
             output,
             validated,
+            clean,
+            gap,
             encoded,
             start,
             done,
@@ -315,6 +439,9 @@ impl Candidate {
     }
 
     pub fn allow_cache_reuse(&self) {
-        self.validated.store(true, Ordering::Release);
+        let _ = self.validated.set(
+            self.clean
+                .is_none_or(|clean| clean && shadow_gap::audit(&self.output.outputs).is_ok()),
+        );
     }
 }

@@ -35,6 +35,15 @@ const TESTNET_GENESIS_WAYPOINT: &str =
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ShadowGapCacheMode {
+    #[default]
+    Off,
+    Observe,
+    Reuse,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ShadowReplayMode {
     #[default]
     Replay,
@@ -85,6 +94,9 @@ pub struct ExecutionConfig {
     /// enable a new execution path in the node process.
     pub shadow_replay_enabled: bool,
     pub shadow_replay_mode: ShadowReplayMode,
+    /// D2b only. Observe audits the formal chain without permitting cache reuse.
+    pub shadow_gap_cache_mode: ShadowGapCacheMode,
+    pub shadow_gap_max_blocks: u8,
     /// Optional explicit Probe subscription JSON for diagnostic BCS comparison.
     pub shadow_probe_filter_json: Option<String>,
     /// PFN observer only. Start a replay window with probability 1/N. Zero disables replay.
@@ -136,6 +148,8 @@ impl Default for ExecutionConfig {
             async_runtime_checks: false,
             shadow_replay_enabled: false,
             shadow_replay_mode: ShadowReplayMode::Replay,
+            shadow_gap_cache_mode: ShadowGapCacheMode::Off,
+            shadow_gap_max_blocks: 8,
             shadow_probe_filter_json: None,
             shadow_replay_sample_rate: 0,
             shadow_replay_concurrency: 2,
@@ -213,6 +227,13 @@ impl ConfigSanitizer for ExecutionConfig {
     ) -> Result<(), Error> {
         let sanitizer_name = Self::get_sanitizer_name();
         let execution_config = &node_config.execution;
+
+        if !(1..=8).contains(&execution_config.shadow_gap_max_blocks) {
+            return Err(Error::ConfigSanitizerFailed(
+                sanitizer_name,
+                "shadow_gap_max_blocks must be between 1 and 8".into(),
+            ));
+        }
 
         if execution_config.shadow_replay_enabled
             && (execution_config.shadow_replay_concurrency == 0
@@ -460,12 +481,24 @@ mod test {
             serde_yaml::from_str("shadow_replay_mode: payload_execute").unwrap();
         assert_eq!(d2b.shadow_replay_mode, ShadowReplayMode::PayloadExecute);
         assert!(d2b.shadow_probe_filter_json.is_none());
+        assert_eq!(d2b.shadow_gap_cache_mode, ShadowGapCacheMode::Off);
+        assert_eq!(d2b.shadow_gap_max_blocks, 8);
+        for mode in ["observe", "reuse"] {
+            let cfg: ExecutionConfig =
+                serde_yaml::from_str(&format!("shadow_gap_cache_mode: {mode}")).unwrap();
+            assert_ne!(cfg.shadow_gap_cache_mode, ShadowGapCacheMode::Off);
+        }
         assert_eq!(config.execution.shadow_replay_window, 1);
         assert_eq!(config.execution.shadow_replay_concurrency, 2);
         config.execution.shadow_replay_enabled = true;
         let validate =
             |config: &NodeConfig| ExecutionConfig::sanitize(config, NodeType::Validator, None);
         validate(&config).unwrap();
+        for n in [0, 9] {
+            config.execution.shadow_gap_max_blocks = n;
+            assert!(validate(&config).is_err());
+        }
+        config.execution.shadow_gap_max_blocks = 8;
         assert_eq!(config.execution.shadow_replay_hold_budget_ms, 300);
         assert_eq!(config.execution.shadow_replay_timeout_limit, 3);
         config.execution.shadow_replay_hold_budget_ms = 0;

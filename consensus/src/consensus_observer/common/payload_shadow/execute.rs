@@ -3,8 +3,11 @@
 
 //! D2b has no publication handle. Its only output is a bounded, one-shot comparison.
 use super::*;
+use aptos_config::config::ShadowGapCacheMode;
 use aptos_execution_probe::DiagnosticFilter;
-use aptos_executor::block_executor::{Candidate, PredictionInput, PredictionVm};
+use aptos_executor::block_executor::{
+    Candidate, GapPolicy, GapScope, GapStep, PredictionInput, PredictionVm,
+};
 use aptos_executor_types::execution_output::ExecutionOutput;
 use aptos_logger::warn;
 use std::sync::{
@@ -12,6 +15,20 @@ use std::sync::{
     mpsc,
 };
 use tokio::sync::oneshot;
+
+pub(super) type Scan = Arc<OnceCell<Outcome<(GapStep, Duration, Duration)>>>;
+pub(super) fn report_scan(row: &mut serde_json::Value, scan: &Scan) {
+    let status = match scan.get() {
+        None => "pending",
+        Some(Err(reason)) => *reason,
+        Some(Ok((step, scan, delay))) => {
+            row["gap_scan_us"] = serde_json::json!(scan.as_micros());
+            row["gap_scan_ready_us"] = serde_json::json!(delay.as_micros());
+            step.status()
+        },
+    };
+    row["gap_scan"] = serde_json::json!(status);
+}
 
 const TTL: Duration = Duration::from_secs(2);
 pub(super) struct Pending {
@@ -31,6 +48,7 @@ struct Job {
 }
 
 pub(super) struct Worker {
+    scans: Option<Arc<Semaphore>>,
     queue: mpsc::SyncSender<Job>,
     stopped: Arc<AtomicBool>,
     filter: Option<DiagnosticFilter>,
@@ -79,6 +97,54 @@ fn stop(stopped: &AtomicBool, id: HashValue, reason: &str) {
 }
 
 impl Worker {
+    pub(super) fn auditing(&self) -> bool {
+        self.scans.is_some()
+    }
+
+    pub(super) fn scan(
+        &self,
+        cell: Scan,
+        formal: Option<&ExecutionOutput>,
+        scope: GapScope,
+        id: HashValue,
+        parent: HashValue,
+        done: Instant,
+    ) {
+        let Some(formal) = formal else {
+            let _ = cell.set(Err("missing_output"));
+            return;
+        };
+        if formal.next_epoch_state.is_some() || formal.to_commit.is_reconfig() {
+            let _ = cell.set(Err("reconfiguration"));
+            return;
+        }
+        if formal.positions.is_some() || formal.orders.is_some() || formal.collateral.is_some() {
+            let _ = cell.set(Err("native_overlay"));
+            return;
+        }
+        let Some(permit) = self
+            .scans
+            .as_ref()
+            .and_then(|s| s.clone().try_acquire_owned().ok())
+        else {
+            let _ = cell.set(Err("scan_busy"));
+            return;
+        };
+        let formal = formal.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let start = Instant::now();
+            let step = GapStep::scan(
+                scope,
+                id,
+                parent,
+                formal.first_version,
+                &formal.to_commit.transaction_outputs,
+            );
+            let _ = cell.set(Ok((step, start.elapsed(), done.elapsed())));
+        });
+    }
+
     pub(super) fn new(config: &ExecutionConfig, executor: &Executor) -> Option<Self> {
         let filter = match config.shadow_probe_filter_json.as_deref() {
             None => None,
@@ -90,6 +156,10 @@ impl Worker {
                 },
             },
         };
+        let mode = config.shadow_gap_cache_mode;
+        let max = config.shadow_gap_max_blocks;
+        let auditing = mode != ShadowGapCacheMode::Off;
+        info!("OBSERVER_D2_GAP mode={:?} max_blocks={}", mode, max);
         let concurrency = usize::from(config.shadow_replay_concurrency);
         let hold = Duration::from_millis(config.shadow_replay_hold_budget_ms.into());
         let limit = config.shadow_replay_timeout_limit;
@@ -147,9 +217,32 @@ impl Worker {
                         let view = executor
                             .shadow_parent_view(input.parent, tree)
                             .ok_or("stale_parent")?;
-                        let result = vm.run(input, view, concurrency, || {
-                            gate().filter(|_| captured.elapsed() < hold)
+                        let policy = auditing.then_some(GapPolicy {
+                            mode,
+                            max,
+                            scope: GapScope {
+                                epoch: input.epoch,
+                                generation,
+                                tree,
+                                window,
+                            },
                         });
+                        let lookup = |key| {
+                            let state = service.state.lock();
+                            if state.generation != generation || state.tree != tree {
+                                return Err("reset");
+                            }
+                            let scan = state
+                                .entries
+                                .get(&key)
+                                .and_then(|e| e.gap_step.as_ref())
+                                .ok_or("missing_step")?;
+                            (*scan.get().ok_or("pending_step")?).map(|record| record.0)
+                        };
+                        let result =
+                            vm.run_with_gap(input, view, concurrency, policy, lookup, || {
+                                gate().filter(|_| captured.elapsed() < hold)
+                            });
                         if executor.shadow_generation() != tree
                             || service.state.lock().generation != generation
                         {
@@ -161,7 +254,7 @@ impl Worker {
                             _ => captured.elapsed(),
                         };
                         if let Err(e) = result {
-                            if e != "oversize_output" && e != "invalid_view" {
+                            if matches!(e, "vm_error" | "output_length" | "encode_error") {
                                 stop(&flag, id, e);
                             }
                             return Err(e);
@@ -206,6 +299,7 @@ impl Worker {
             filter.is_some()
         );
         Some(Self {
+            scans: auditing.then(|| Arc::new(Semaphore::new(8))),
             queue,
             stopped,
             filter,
@@ -292,6 +386,18 @@ impl Worker {
             .as_ref()
             .map_err(|e| *e)?;
         let before = order.is_some_and(|o| c.start < o);
+        if self.auditing() {
+            merge(
+                row,
+                serde_json::json!({
+                    "gap_anchor":c.gap.anchor.map(|h|h.to_hex()),"gap_decision":c.gap.decision,
+                    "gap_blocks":c.gap.skipped,"gap_reused":c.gap.reused,
+                    "gap_check_us":c.gap.check_time.as_micros(),"cache_serial":c.gap.serial,
+                    "cache_age_executions":c.gap.age,
+                    "reuse_kind":if c.gap.reused{"gap"}else if c.depth>1 && c.framework_prefetch.is_zero(){"adjacent"}else{"cold"}
+                }),
+            );
+        }
         merge(
             row,
             serde_json::json!({

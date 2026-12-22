@@ -10,6 +10,7 @@ use std::{
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct ShadowTiming {
+    pub gap_reused: bool,
     pub cache_ready: Duration,
     pub framework_prefetch: Duration,
     pub block_execution: Duration,
@@ -17,6 +18,12 @@ pub struct ShadowTiming {
 
 thread_local! {
     static TIMING: Cell<ShadowTiming> = Cell::new(ShadowTiming::default());
+}
+
+pub(crate) fn record_gap_reuse() {
+    let mut timing = TIMING.get();
+    timing.gap_reused = true;
+    TIMING.set(timing);
 }
 
 pub fn take() -> ShadowTiming {

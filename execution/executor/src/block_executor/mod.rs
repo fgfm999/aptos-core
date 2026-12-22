@@ -56,7 +56,8 @@ use std::{
 
 pub mod block_tree;
 mod shadow;
-pub use shadow::prediction::{Candidate, Comparison, PredictionInput, PredictionVm};
+pub use aptos_block_executor::shadow_gap::{Scope as GapScope, Step as GapStep};
+pub use shadow::prediction::{Candidate, Comparison, GapPolicy, PredictionInput, PredictionVm};
 
 pub struct BlockExecutor<V> {
     pub db: DbReaderWriter,

@@ -81,6 +81,7 @@ struct Entry {
     parent: Option<Parent>,
     notify: Option<watch::Sender<Option<Parent>>>,
     completed: bool,
+    gap_step: Option<execute::Scan>,
 }
 
 #[derive(Clone)]
@@ -624,7 +625,7 @@ impl Formal {
             return;
         };
         let id = block.id();
-        let (position, sample, order, limit, expired) = {
+        let (position, sample, order, limit, expired, scan) = {
             let mut state = service.state.lock();
             if state.generation != self.generation || executor.shadow_generation() != self.tree {
                 return;
@@ -635,6 +636,11 @@ impl Formal {
                 return;
             }
             entry.completed = true;
+            if position.is_some() && service.worker.as_ref().is_some_and(|w| w.auditing()) {
+                // Install an independent cell before notifying children. Eviction
+                // or reset detaches it even if an old scanner finishes later.
+                entry.gap_step = Some(Arc::new(OnceCell::new()));
+            }
             // Publish all parents, including those outside a sample window.
             entry.publish(Parent {
                 done,
@@ -646,11 +652,31 @@ impl Formal {
                 entry.order,
                 entry.limit,
                 entry.expired,
+                entry.gap_step.clone(),
             )
         };
         let Some((window, pos)) = position else {
             return;
         };
+        let formal = service
+            .worker
+            .as_ref()
+            .and_then(|_| executor.shadow_output(id, self.tree));
+        if let (Some(worker), Some(scan)) = (&service.worker, &scan) {
+            worker.scan(
+                scan.clone(),
+                formal.as_ref(),
+                aptos_executor::block_executor::GapScope {
+                    epoch: block.epoch(),
+                    generation: self.generation,
+                    tree: self.tree,
+                    window,
+                },
+                id,
+                block.parent_id(),
+                done,
+            );
+        }
         let Ok(report_permit) = service.reports.clone().try_acquire_owned() else {
             info!(
                 "OBSERVER_D2 {}",
@@ -690,10 +716,7 @@ impl Formal {
             } else {
                 "missing_payload"
             }));
-        let formal = service
-            .worker
-            .as_ref()
-            .and_then(|_| executor.shadow_output(id, self.tree));
+
         tokio::spawn(async move {
             // Formal execution never waits on a prediction. Only this bounded
             // reporting task joins the two possible arrival orders.
@@ -713,6 +736,9 @@ impl Formal {
                     "failed_authors":self.header.as_ref().map(|m|m.failed),
                     "formal_us":delta(done,start),"result":result.err().unwrap_or("unsupported_actual")
                 });
+                if let Some(scan) = scan {
+                    execute::report_scan(&mut row, &scan);
+                }
                 if let Some(s) = &sample {
                     let time = |t| delta(t, s.received);
                     let parent_match = s.parent == Some(parent);
