@@ -7,6 +7,8 @@ pub mod decibel;
 mod filter;
 mod packets;
 pub mod payload;
+pub mod prediction;
+pub mod prediction_wire;
 pub mod wire;
 
 use anyhow::Result;

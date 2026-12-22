@@ -184,6 +184,7 @@ pub fn start_consensus_observer(
         } else {
             None
         };
+        let prediction = node_config.execution_probe.prediction_address.zip(probe.clone());
         let mut executor = BlockExecutor::<AptosVMBlockExecutor>::new(aptos_db.clone())
             .with_execution_probe(probe);
         let public =
@@ -196,6 +197,7 @@ pub fn start_consensus_observer(
             crate::consensus_observer::common::payload_shadow::install(
                 &node_config.execution,
                 &executor,
+                prediction,
             );
         }
         let execution_proxy = ExecutionProxy::new(

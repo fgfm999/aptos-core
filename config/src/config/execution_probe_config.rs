@@ -52,6 +52,8 @@ pub struct ExecutionProbeConfig {
     pub include_data: bool,
     pub data_format: ExecutionProbeDataFormat,
     pub address: SocketAddr,
+    /// Optional loopback-only D3a endpoint for unverified D2b candidates.
+    pub prediction_address: Option<SocketAddr>,
     /// Additional selection within successful user transactions; shared by all subscribers.
     pub transaction_filter: Option<ExecutionProbeFilter>,
 }
@@ -59,6 +61,7 @@ impl Default for ExecutionProbeConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            prediction_address: None,
             include_data: false,
             data_format: ExecutionProbeDataFormat::Json,
             transaction_filter: None,
@@ -74,6 +77,7 @@ mod tests {
     fn disabled_default_and_config_roundtrip() {
         let config: ExecutionProbeConfig = serde_yaml::from_str("{}").unwrap();
         assert!(!config.enabled);
+        assert!(config.prediction_address.is_none());
         assert!(!config.include_data);
         assert!(config.transaction_filter.is_none());
         assert_eq!(config.data_format, ExecutionProbeDataFormat::Json);

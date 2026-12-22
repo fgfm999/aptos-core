@@ -2,7 +2,7 @@
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
 //! D2a prepares inputs. D2b additionally executes a private prediction.
-//! Neither mode publishes to Probe or inserts a prediction into the formal tree.
+//! D3a publishes only on a separate endpoint. Predictions never enter the formal tree.
 mod execute;
 use super::prediction::{delta, Prediction, Rules};
 use crate::{
@@ -111,6 +111,9 @@ impl State {
     fn clear(&mut self, tree: u64) {
         self.generation += 1;
         self.tree = tree;
+        if let Some(p) = predictions() {
+            p.reset(self.generation, tree);
+        }
         self.entries.clear();
         self.ids.clear();
         self.windows.clear();
@@ -156,7 +159,15 @@ impl State {
     }
 }
 
-pub(crate) fn install(config: &ExecutionConfig, executor: &Arc<Executor>) {
+type PredictionConfig = Option<(std::net::SocketAddr, aptos_execution_probe::Publisher)>;
+fn predictions() -> Option<&'static aptos_execution_probe::prediction::Predictions> {
+    SERVICE.get()?.worker.as_ref()?.predictions.as_ref()
+}
+pub(crate) fn install(
+    config: &ExecutionConfig,
+    executor: &Arc<Executor>,
+    prediction: PredictionConfig,
+) {
     if !config.shadow_replay_enabled
         || config.shadow_replay_sample_rate == 0
         || config.shadow_replay_mode == ShadowReplayMode::Replay
@@ -164,7 +175,7 @@ pub(crate) fn install(config: &ExecutionConfig, executor: &Arc<Executor>) {
         return;
     }
     let (mode, worker) = if config.shadow_replay_mode == ShadowReplayMode::PayloadExecute {
-        let Some(worker) = execute::Worker::new(config, executor) else {
+        let Some(worker) = execute::Worker::new(config, executor, prediction) else {
             return;
         };
         ("payload_execute", Some(worker))
@@ -677,10 +688,16 @@ impl Formal {
                 done,
             );
         }
+        // Detect holes in the independent window manifest even with out-of-order reports.
+        static SAMPLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sample_seq =
+            predictions().map(|_| SAMPLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+        let sessions = predictions().map(|p| p.sessions());
+        let stream_generation = predictions().map(|p| p.generation());
         let Ok(report_permit) = service.reports.clone().try_acquire_owned() else {
             info!(
                 "OBSERVER_D2 {}",
-                serde_json::json!({"generation":self.generation,"epoch":block.epoch(),
+                serde_json::json!({"generation":self.generation,"epoch":block.epoch(),"sample_seq":sample_seq,"formal_session_id":sessions.map(|s|s.1),"stream_generation":stream_generation,"delivery":"report_busy","bot_count":null,
                 "block_id":id.to_hex(),"window_id":window,"window_pos":pos,"user_count":users.len(),"result":"report_busy"})
             );
             return;
@@ -720,7 +737,7 @@ impl Formal {
         tokio::spawn(async move {
             // Formal execution never waits on a prediction. Only this bounded
             // reporting task joins the two possible arrival orders.
-            let pending = match (&service.worker, &sample, result) {
+            let mut pending = match (&service.worker, &sample, result) {
                 (Some(_), Some(s), Ok(())) => execute::receive(s).await,
                 (_, _, Err(reason)) => Err(reason),
                 _ => Err("disabled"),
@@ -809,6 +826,15 @@ impl Formal {
                 }
                 if let Some(worker) = &service.worker {
                     row["bot_count"] = serde_json::json!(worker.formal_count(formal.as_ref()));
+                    let receipt = pending.as_mut().ok().and_then(|p| p.receipt.take());
+                    if let Some((prediction_session, formal_session)) = sessions {
+                        merge(
+                            &mut row,
+                            serde_json::json!({"sample_seq":sample_seq,"prediction_session_id":prediction_session,"formal_session_id":formal_session,
+                         "stream_generation":stream_generation,"candidate_id":receipt.as_ref().map(|r|r.id()),
+                         "delivery":pending.as_ref().map(|p|p.delivery).unwrap_or("no_candidate")}),
+                        );
+                    }
                     let status = match &sample {
                         Some(s) => worker
                             .compare(
@@ -825,6 +851,9 @@ impl Formal {
                         None => "missing_payload",
                     };
                     row["execution"] = serde_json::json!(status);
+                    if let Some(r) = receipt {
+                        r.finish(status, &row);
+                    }
                 }
                 info!("OBSERVER_D2 {}", row);
             });

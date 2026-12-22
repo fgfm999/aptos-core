@@ -59,7 +59,7 @@ pub struct PredictionVm {
 pub struct Candidate {
     input: Input,
     output: Output,
-    encoded: Vec<ExecutedTransactionData>,
+    encoded: Arc<Vec<ExecutedTransactionData>>,
     validated: Arc<OnceLock<bool>>,
     clean: Option<bool>,
     pub gap: GapStats,
@@ -306,7 +306,7 @@ impl PredictionVm {
             validated,
             clean,
             gap,
-            encoded,
+            encoded: Arc::new(encoded),
             start,
             done,
             ready: Instant::now(),
@@ -317,6 +317,35 @@ impl PredictionVm {
 }
 
 impl Candidate {
+    /// Project native user outputs using the same keep partition as encode().
+    /// The network owns no parent view, VM output or cache approval handle.
+    pub fn projection(
+        &self,
+        filter: &DiagnosticFilter,
+    ) -> (Arc<Vec<ExecutedTransactionData>>, Vec<usize>) {
+        let mut selected = Vec::new();
+        let mut ordinal = 0;
+        for (txn, out) in self
+            .input
+            .provider
+            .get_txns()
+            .iter()
+            .zip(&self.output.outputs)
+        {
+            if !matches!(out.status(),TransactionStatus::Keep(s) if s.is_success()) {
+                continue;
+            }
+            if let Some(user) = txn.borrow_into_inner().try_as_signed_user_txn() {
+                if filter.matches(user, out) {
+                    selected.push(ordinal);
+                }
+                ordinal += 1;
+            }
+        }
+        debug_assert_eq!(ordinal, self.encoded.len());
+        (self.encoded.clone(), selected)
+    }
+
     #[cfg(test)]
     pub(super) fn check_differences(&mut self, formal: &ExecutionOutput) {
         assert_eq!(self.encoded.len(), 1);
@@ -328,9 +357,13 @@ impl Candidate {
         let diff = self.compare(formal, None).unwrap();
         assert!(!diff.metadata && !diff.full && diff.bcs_match && diff.user_diff.is_none());
         self.output.outputs[0] = metadata;
-        self.encoded[0].execution_output_bcs.push(0);
+        Arc::make_mut(&mut self.encoded)[0]
+            .execution_output_bcs
+            .push(0);
         assert!(!self.compare(formal, None).unwrap().bcs_match);
-        self.encoded[0].execution_output_bcs.pop();
+        Arc::make_mut(&mut self.encoded)[0]
+            .execution_output_bcs
+            .pop();
         self.output.outputs[1] = TransactionOutput::new_empty_success();
         let bad = self.compare(formal, None).unwrap();
         assert!(!bad.full);
@@ -419,7 +452,7 @@ impl Candidate {
         }
         module_change |= formal.to_commit.transaction_outputs.iter().any(invalidates);
         let full = compare(&self.input, formal, &self.output).is_ok();
-        let bcs_match = actual == self.encoded;
+        let bcs_match = actual == *self.encoded;
         let bot_match = filter.map(|_| {
             bot.iter()
                 .map(|&i| &actual[i])

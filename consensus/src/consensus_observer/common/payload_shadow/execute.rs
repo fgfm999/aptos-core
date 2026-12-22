@@ -1,10 +1,14 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! D2b has no publication handle. Its only output is a bounded, one-shot comparison.
+//! D2b comparison remains independent of optional D3a best-effort delivery.
 use super::*;
 use aptos_config::config::ShadowGapCacheMode;
-use aptos_execution_probe::DiagnosticFilter;
+use aptos_execution_probe::{
+    prediction::{Predictions, Receipt},
+    prediction_wire::CandidateChunk,
+    DiagnosticFilter,
+};
 use aptos_executor::block_executor::{
     Candidate, GapPolicy, GapScope, GapStep, PredictionInput, PredictionVm,
 };
@@ -33,6 +37,8 @@ pub(super) fn report_scan(row: &mut serde_json::Value, scan: &Scan) {
 const TTL: Duration = Duration::from_secs(2);
 pub(super) struct Pending {
     candidate: Candidate,
+    pub(super) receipt: Option<Receipt>,
+    pub(super) delivery: &'static str,
     _bytes: OwnedSemaphorePermit,
     _slot: OwnedSemaphorePermit,
 }
@@ -40,6 +46,9 @@ pub(super) type Ticket = oneshot::Receiver<Outcome<Pending>>;
 
 struct Job {
     input: PredictionInput,
+    stream_generation: u64,
+    round: u64,
+    pos: u64,
     tree: u64,
     window: u64,
     received: Instant,
@@ -48,6 +57,7 @@ struct Job {
 }
 
 pub(super) struct Worker {
+    pub(super) predictions: Option<Predictions>,
     scans: Option<Arc<Semaphore>>,
     queue: mpsc::SyncSender<Job>,
     stopped: Arc<AtomicBool>,
@@ -92,6 +102,9 @@ impl Windows {
 
 fn stop(stopped: &AtomicBool, id: HashValue, reason: &str) {
     if !stopped.swap(true, Ordering::AcqRel) {
+        if let Some(p) = predictions() {
+            p.stop();
+        }
         warn!("OBSERVER_D2_STOP block={} reason={}", id.to_hex(), reason);
     }
 }
@@ -145,7 +158,11 @@ impl Worker {
         });
     }
 
-    pub(super) fn new(config: &ExecutionConfig, executor: &Executor) -> Option<Self> {
+    pub(super) fn new(
+        config: &ExecutionConfig,
+        executor: &Executor,
+        prediction: PredictionConfig,
+    ) -> Option<Self> {
         let filter = match config.shadow_probe_filter_json.as_deref() {
             None => None,
             Some(json) => match executor.shadow_filter(json) {
@@ -156,6 +173,27 @@ impl Worker {
                 },
             },
         };
+        let predictions = prediction.and_then(|(addr, probe)| {
+            match Predictions::start(
+                addr,
+                &probe,
+                config
+                    .shadow_probe_filter_json
+                    .as_deref()
+                    .unwrap_or_default(),
+                config.shadow_replay_sample_rate,
+                config.shadow_replay_window,
+            ) {
+                Ok(p) => {
+                    info!("OBSERVER_D3 listening={} session={}", addr, p.sessions().0);
+                    Some(p)
+                },
+                Err(e) => {
+                    warn!("OBSERVER_D3 disabled: {}", e);
+                    None
+                },
+            }
+        });
         let mode = config.shadow_gap_cache_mode;
         let max = config.shadow_gap_max_blocks;
         let auditing = mode != ShadowGapCacheMode::Off;
@@ -176,6 +214,9 @@ impl Worker {
                 for job in rx {
                     let Job {
                         input,
+                        stream_generation,
+                        round,
+                        pos,
                         tree,
                         window,
                         received,
@@ -183,6 +224,8 @@ impl Worker {
                         _permit,
                     } = job;
                     let id = input.block;
+                    let parent = input.parent;
+                    let epoch = input.epoch;
                     let generation = input.generation;
                     let result = (|| {
                         let service = SERVICE.get().ok_or("reset")?;
@@ -278,7 +321,50 @@ impl Worker {
                             .clone()
                             .try_acquire_many_owned(candidate.bytes as u32)
                             .map_err(|_| "pending_bytes")?;
+                        // Order may arrive during VM execution. Only formal completion,
+                        // expiry, reset or stop invalidates publication at this point.
+                        let publication = (|| {
+                            let worker = service.worker.as_ref().ok_or("disabled")?;
+                            let p = worker.predictions.as_ref().ok_or("disabled")?;
+                            if !p.interested() {
+                                return Err("no_subscriber");
+                            }
+                            let (data, indices) =
+                                candidate.projection(worker.filter.as_ref().ok_or("no_filter")?);
+                            let state = service.state.lock();
+                            let entry = state.entries.get(&id).ok_or("evicted")?;
+                            if entry.completed
+                                || entry.expired
+                                || reply.is_closed()
+                                || flag.load(Ordering::Acquire)
+                                || state.generation != generation
+                                || executor.shadow_generation() != tree
+                            {
+                                return Err("late_or_reset");
+                            }
+                            drop(state);
+                            p.publish(
+                                (stream_generation, generation, tree),
+                                CandidateChunk {
+                                    block_id: id.to_vec(),
+                                    parent_block_id: parent.to_vec(),
+                                    epoch,
+                                    round,
+                                    window_id: window,
+                                    window_pos: pos,
+                                    ..Default::default()
+                                },
+                                data,
+                                indices,
+                                received + TTL,
+                            )
+                        })();
                         Ok(Pending {
+                            delivery: publication
+                                .as_ref()
+                                .map(|_| "queued")
+                                .unwrap_or_else(|e| *e),
+                            receipt: publication.ok(),
                             candidate,
                             _bytes: memory,
                             _slot: slot,
@@ -299,6 +385,7 @@ impl Worker {
             filter.is_some()
         );
         Some(Self {
+            predictions,
             scans: auditing.then(|| Arc::new(Semaphore::new(8))),
             queue,
             stopped,
@@ -329,13 +416,16 @@ impl Worker {
             return Err("reset");
         }
         input.generation = state.generation;
-        let (window, _) = state.position(s.round, service.width).ok_or("reset")?;
+        let (window, pos) = state.position(s.round, service.width).ok_or("reset")?;
         let (reply, ticket) = oneshot::channel();
         drop(state);
         self.queue
             .try_send(Job {
                 input,
                 tree: s.tree,
+                round: s.round,
+                pos,
+                stream_generation: self.predictions.as_ref().map_or(0, Predictions::generation),
                 window,
                 received: s.received,
                 reply,
