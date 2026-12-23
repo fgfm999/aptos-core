@@ -30,11 +30,8 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{broadcast, mpsc};
-use tokio_stream::{
-    wrappers::{ReceiverStream, TcpListenerStream},
-    Stream,
-};
-use tonic::{Request, Response, Status};
+use tokio_stream::{wrappers::ReceiverStream, Stream};
+use tonic::{transport::server::TcpIncoming, Request, Response, Status};
 use wire::{
     execution_probe_server::{ExecutionProbe, ExecutionProbeServer},
     ProbeEvent, SubscribeRequest, TransactionId,
@@ -289,6 +286,12 @@ fn start_listener(listener: std::net::TcpListener, chain_id: u32) -> Result<Publ
     start_listener_with_data(listener, chain_id, None, None)
 }
 
+// serve_with_incoming bypasses the server builder's TCP settings. Disable
+// Nagle on each accepted socket so small frames need not wait for a delayed ACK.
+fn probe_incoming(listener: tokio::net::TcpListener) -> std::io::Result<TcpIncoming> {
+    TcpIncoming::from_listener(listener, true, None).map_err(std::io::Error::other)
+}
+
 fn start_listener_with_data(
     listener: std::net::TcpListener,
     chain_id: u32,
@@ -361,7 +364,10 @@ fn start_listener_with_data(
                     DURATIONS.with_label_values(&["execution_to_publish"]).observe(execution_at.elapsed().as_secs_f64());
                 }
             };
-            let server = tonic::transport::Server::builder().add_service(ExecutionProbeServer::new(Service(hub))).serve_with_incoming(TcpListenerStream::new(listener));
+            let incoming = probe_incoming(listener).expect("execution probe incoming");
+            let server = tonic::transport::Server::builder()
+                .add_service(ExecutionProbeServer::new(Service(hub)))
+                .serve_with_incoming(incoming);
             tokio::select! { _ = worker => {}, result = server => { if let Err(e) = result { aptos_logger::error!("execution probe server failed: {}", e); } } }
         });
     })?;
@@ -528,6 +534,18 @@ mod tests {
         write_set::WriteSet,
     };
     use tokio_stream::StreamExt;
+
+    #[tokio::test]
+    async fn probe_enables_nodelay_on_each_accepted_socket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut incoming = probe_incoming(listener).unwrap();
+        for _ in 0..2 {
+            let _client = tokio::net::TcpStream::connect(address).await.unwrap();
+            let server = incoming.next().await.unwrap().unwrap();
+            assert!(server.nodelay().unwrap());
+        }
+    }
 
     pub(super) fn user() -> Transaction {
         user_at(AccountAddress::ONE, vec![])

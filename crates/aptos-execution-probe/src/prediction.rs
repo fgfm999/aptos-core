@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{broadcast, mpsc, watch, OwnedSemaphorePermit, Semaphore};
-use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
 pub fn canonical_filter(json: &str) -> Result<String> {
@@ -118,7 +118,7 @@ impl Predictions {
                             let listener = tokio::net::TcpListener::from_std(listener)?;
                             tonic::transport::Server::builder()
                                 .add_service(PredictionProbeServer::new(server))
-                                .serve_with_incoming(TcpListenerStream::new(listener))
+                                .serve_with_incoming(crate::probe_incoming(listener)?)
                                 .await?;
                             Ok(())
                         })
@@ -463,7 +463,7 @@ mod tests {
         let other = listener.local_addr().unwrap();
         let server = tonic::transport::Server::builder()
             .add_service(PredictionProbeServer::new(p.clone()))
-            .serve_with_incoming(TcpListenerStream::new(listener));
+            .serve_with_incoming(crate::probe_incoming(listener).unwrap());
         tokio::spawn(server);
         let mut fc =
             wire::execution_probe_client::ExecutionProbeClient::connect(format!("http://{addr}"))

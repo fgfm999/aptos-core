@@ -124,7 +124,8 @@ pub fn bootstrap(
         if let Some(port_tx) = port_tx {
             port_tx.send(listener.local_addr().unwrap().port()).unwrap();
         }
-        let incoming = TcpIncoming::from_listener(listener, false, None).unwrap();
+        // Disable Nagle for small streaming batches on both gRPC interfaces.
+        let incoming = TcpIncoming::from_listener(listener, true, None).unwrap();
 
         // Make port into a config
         router.serve_with_incoming(incoming).await.unwrap();
