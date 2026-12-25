@@ -33,6 +33,8 @@ message CandidateChunk {
   uint32 chunk_index = 8;
   bool last_chunk = 9;
   repeated aptos.experimental.execution.v1.ExecutedTransactionData transaction_data = 10;
+  // Timestamp from the block header in Unix microseconds.
+  optional uint64 block_timestamp_usecs = 11;
 }
 
 message Verdict {

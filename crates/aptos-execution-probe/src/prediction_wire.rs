@@ -49,6 +49,8 @@ pub struct CandidateChunk {
     pub last_chunk: bool,
     #[prost(message, repeated, tag = "10")]
     pub transaction_data: Vec<crate::wire::ExecutedTransactionData>,
+    #[prost(uint64, optional, tag = "11")]
+    pub block_timestamp_usecs: Option<u64>,
 }
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Verdict {
