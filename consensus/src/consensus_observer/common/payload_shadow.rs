@@ -48,6 +48,7 @@ struct Service {
     worker: Option<execute::Worker>,
     executor: Weak<Executor>,
     rate: u32,
+    log_blocks: bool,
     width: u16,
     permits: Arc<Semaphore>,
     reports: Arc<Semaphore>,
@@ -186,6 +187,7 @@ pub(crate) fn install(
         worker,
         executor: Arc::downgrade(executor),
         rate: config.shadow_replay_sample_rate,
+        log_blocks: config.shadow_replay_log_blocks,
         width: config.shadow_replay_window.max(1),
         permits: Arc::new(Semaphore::new(8)),
         reports: Arc::new(Semaphore::new(128)),
@@ -855,7 +857,9 @@ impl Formal {
                         r.finish(status, &row);
                     }
                 }
-                info!("OBSERVER_D2 {}", row);
+                if service.log_blocks || row["user_match"] == false || row["bot_match"] == false {
+                    info!("OBSERVER_D2 {}", row);
+                }
             });
         });
     }

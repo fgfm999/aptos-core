@@ -945,6 +945,7 @@ mod tests {
             mode: ShadowGapCacheMode::Reuse,
             scope,
             max: 2,
+            continuous: false,
         };
         let mut observed = prediction::PredictionVm::default();
         let observe = prediction::GapPolicy {

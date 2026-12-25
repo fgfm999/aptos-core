@@ -263,6 +263,7 @@ impl Worker {
                         let policy = auditing.then_some(GapPolicy {
                             mode,
                             max,
+                            continuous: service.rate == 1,
                             scope: GapScope {
                                 epoch: input.epoch,
                                 generation,

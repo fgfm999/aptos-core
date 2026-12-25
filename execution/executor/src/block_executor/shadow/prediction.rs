@@ -20,6 +20,7 @@ pub struct GapPolicy {
     pub mode: ShadowGapCacheMode,
     pub scope: Scope,
     pub max: u8,
+    pub continuous: bool,
 }
 
 pub struct GapStats {
@@ -175,12 +176,18 @@ impl PredictionVm {
         let anchor = self.engine.cached.as_ref().map(|c| c.2);
         let reuse = policy.is_some_and(|p| p.mode == ShadowGapCacheMode::Reuse);
         let approval = self.validated.as_ref().and_then(|a| a.get()).copied();
+        let adjacent = anchor == Some(input.parent);
         let same_scope = policy.is_some_and(|p| {
-            self.scope == Some(p.scope)
-                && p.scope.epoch == input.epoch
+            self.scope.is_some_and(|old| {
+                old == p.scope
+                    || (p.continuous
+                        && adjacent
+                        && old.epoch == p.scope.epoch
+                        && old.generation == p.scope.generation
+                        && old.tree == p.scope.tree)
+            }) && p.scope.epoch == input.epoch
                 && p.scope.generation == job.generation
         });
-        let adjacent = anchor == Some(input.parent);
         let decision = match (policy, anchor) {
             (None, _) => Err("off"),
             (_, None) => Err("cold"),

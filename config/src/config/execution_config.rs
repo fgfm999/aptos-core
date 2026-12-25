@@ -101,6 +101,8 @@ pub struct ExecutionConfig {
     pub shadow_probe_filter_json: Option<String>,
     /// PFN observer only. Start a replay window with probability 1/N. Zero disables replay.
     pub shadow_replay_sample_rate: u32,
+    /// Emit per-block Observer prediction diagnostics.
+    pub shadow_replay_log_blocks: bool,
     /// Maximum BlockSTM workers for a shadow block.
     pub shadow_replay_concurrency: u16,
     /// Consecutive attempts per sample, including metadata-only blocks.
@@ -152,6 +154,7 @@ impl Default for ExecutionConfig {
             shadow_gap_max_blocks: 8,
             shadow_probe_filter_json: None,
             shadow_replay_sample_rate: 0,
+            shadow_replay_log_blocks: true,
             shadow_replay_concurrency: 2,
             shadow_replay_window: 1,
             shadow_replay_hold_budget_ms: 300,
