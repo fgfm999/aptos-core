@@ -1,0 +1,28 @@
+{
+  "version": "8649227027",
+  "type": "TRANSACTION_TYPE_USER",
+  "info": {
+    "success": true
+  },
+  "user": {
+    "request": {
+      "sender": "0x1419827858eb7775c3d499c304a4b57431e1e03390c94570afaee8fe401c2e54",
+      "payload": {
+        "type": "TYPE_ENCRYPTED_TRANSACTION_PAYLOAD",
+        "encryptedTransactionPayload": {
+          "decrypted": {
+            "entryFunctionPayload": {
+              "function": {
+                "module": {
+                  "address": "0x1419827858eb7775c3d499c304a4b57431e1e03390c94570afaee8fe401c2e54",
+                  "name": "agent"
+                },
+                "name": "trade"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -4,14 +4,15 @@
 use crate::{errors::FilterError, traits::Filterable, utils::standardize_address};
 use anyhow::{anyhow, Error};
 use aptos_protos::transaction::v1::{
+    decrypted_payload_state::DecryptedPayload, encrypted_transaction_payload::State,
     multisig_transaction_payload, transaction::TxnData, transaction_payload, EntryFunctionId,
-    EntryFunctionPayload, Transaction, TransactionPayload,
+    EntryFunctionPayload, MultisigPayload, Transaction, TransactionPayload,
 };
 use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
 
 /// We use this for UserTransactions.
-/// We support UserPayload and MultisigPayload
+/// Supports direct, multisig and decrypted entry functions.
 ///
 /// Example:
 /// ```
@@ -98,7 +99,6 @@ impl Filterable<Transaction> for UserTransactionFilter {
         }
 
         if let Some(payload_filter) = &self.payload {
-            // Get the entry_function_payload from both UserPayload and MultisigPayload
             let entry_function_payload = user_request
                 .payload
                 .as_ref()
@@ -271,26 +271,69 @@ impl Filterable<EntryFunctionPayload> for UserTransactionPayloadFilter {
     }
 }
 
-/// Get the entry_function_payload from both UserPayload and MultisigPayload
+/// Read the actual entry function after decryption. Payloads without a known
+/// entry retain the existing behavior in the caller.
 fn get_entry_function_payload_from_transaction_payload(
     payload: &TransactionPayload,
 ) -> Option<&EntryFunctionPayload> {
-    if let Some(payload) = &payload.payload {
-        match payload {
-            transaction_payload::Payload::EntryFunctionPayload(ef_payload) => Some(ef_payload),
-            transaction_payload::Payload::MultisigPayload(ms_payload) => ms_payload
-                .transaction_payload
-                .as_ref()
-                .and_then(|tp| tp.payload.as_ref())
-                .and_then(|payload| match payload {
-                    multisig_transaction_payload::Payload::EntryFunctionPayload(ef_payload) => {
-                        Some(ef_payload)
-                    },
-                    multisig_transaction_payload::Payload::ScriptPayload(_) => None,
-                }),
-            _ => None,
-        }
-    } else {
-        None
+    use transaction_payload::Payload;
+    match payload.payload.as_ref()? {
+        Payload::EntryFunctionPayload(entry) => Some(entry),
+        Payload::MultisigPayload(multisig) => multisig_entry_function(multisig),
+        Payload::EncryptedTransactionPayload(encrypted) => match encrypted.state.as_ref()? {
+            State::Decrypted(decrypted) => match decrypted.decrypted_payload.as_ref()? {
+                DecryptedPayload::EntryFunctionPayload(entry) => Some(entry),
+                DecryptedPayload::MultisigPayload(multisig) => multisig_entry_function(multisig),
+                DecryptedPayload::ScriptPayload(_) => None,
+            },
+            State::FailedDecryption(_) => None,
+        },
+        _ => None,
+    }
+}
+
+fn multisig_entry_function(payload: &MultisigPayload) -> Option<&EntryFunctionPayload> {
+    match payload.transaction_payload.as_ref()?.payload.as_ref()? {
+        multisig_transaction_payload::Payload::EntryFunctionPayload(entry) => Some(entry),
+        multisig_transaction_payload::Payload::ScriptPayload(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BooleanTransactionFilter;
+    use serde_json::json;
+
+    const DECIBEL: &str = "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06";
+    const AGENT: &str = "0x1419827858eb7775c3d499c304a4b57431e1e03390c94570afaee8fe401c2e54";
+
+    #[test]
+    fn decrypted_agent_trade_is_kept_by_the_indexer_filter() {
+        // This fixture retains the fields inspected by the filter from Kira's
+        // unfiltered RawData response for mainnet version 8649227027.
+        let json: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/decrypted-agent-8649227027.json"
+        ))
+        .unwrap();
+        let txn: Transaction = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(txn.version, 8649227027);
+        let filter = |address| {
+            serde_json::from_value::<BooleanTransactionFilter>(json!({
+                "and": [
+                    {"type": "TransactionRootFilter", "success": true, "txn_type": 4},
+                    {"not": {"type": "UserTransactionFilter", "payload": {"function": {"address": address}}}}
+                ]
+            }))
+            .unwrap()
+        };
+        let keep_non_decibel = filter(DECIBEL);
+        assert!(keep_non_decibel.matches(&txn));
+        assert!(!filter(AGENT).matches(&txn));
+
+        let mut decibel = json;
+        decibel["user"]["request"]["payload"]["encryptedTransactionPayload"]["decrypted"]
+            ["entryFunctionPayload"]["function"]["module"]["address"] = json!(DECIBEL);
+        assert!(!keep_non_decibel.matches(&serde_json::from_value(decibel).unwrap()));
     }
 }
